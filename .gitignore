@@ -1,0 +1,36 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Local Portable Toolchains & Secrets
+.toolchain/
+.env
+.env.*
+.kalicode/
+*.key
+*.pem
+*.jks
+*.keystore
+
+# Android / Gradle / Capacitor Generated Artifacts
+packages/mobile/android/.gradle/
+packages/mobile/android/build/
+packages/mobile/android/app/build/
+packages/mobile/android/local.properties
+packages/mobile/android/app/src/main/assets/public/
+packages/mobile/android/capacitor-cordova-android-plugins/
+*.apk
+*.aab
+
+# Python / ASR Models & Cache
+__pycache__/
+*.pyc
+.venv/
+*.onnx
+
+# OS / Logs / Temp
+*.log
+*.tar.gz
+.DS_Store
+Thumbs.db

@@ -1,0 +1,175 @@
+import fs from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import type { AsrWorkerStatus, RuntimeProcessInfo } from '@kalicode/shared';
+import type { ConfigStore } from '../config/store.js';
+
+export class AsrWorkerManager {
+  private proc: ChildProcess | null = null;
+  private startedAt = 0;
+  private readonly workerScript: string;
+  private readonly modelDir: string;
+  private readonly pylibsDir: string;
+
+  constructor(private readonly store: ConfigStore) {
+    this.workerScript = process.env.ASR_WORKER_SCRIPT ?? '/opt/kalicode-asr/worker.py';
+    this.modelDir = process.env.ASR_MODEL_DIR ?? '/opt/kalicode-asr/models/sense-voice-int8';
+    this.pylibsDir = process.env.ASR_PYLIBS_DIR ?? '/opt/kalicode-asr/pylibs';
+  }
+
+  private getBaseUrl(): string {
+    return `http://127.0.0.1:${this.store.get().asrWorkerPort}`;
+  }
+
+  isInstalled(): boolean {
+    return (
+      fs.existsSync(this.workerScript) &&
+      fs.existsSync(`${this.modelDir}/model.int8.onnx`) &&
+      fs.existsSync(`${this.modelDir}/tokens.txt`)
+    );
+  }
+
+  async ensureRunning(): Promise<boolean> {
+    const health = await this.probeHealth();
+    if (health) return true;
+    if (!fs.existsSync(this.workerScript)) return false;
+
+    const cfg = this.store.get();
+    this.proc = spawn('python3', [this.workerScript], {
+      env: {
+        ...process.env,
+        PYTHONPATH: this.pylibsDir,
+        ASR_MODEL_DIR: this.modelDir,
+        ASR_WORKER_PORT: String(cfg.asrWorkerPort),
+        ASR_IDLE_TTL_SEC: String(cfg.asrIdleTtlSec),
+      },
+      stdio: 'ignore',
+    });
+    this.startedAt = Date.now();
+    this.proc.on('close', () => {
+      this.proc = null;
+    });
+
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 200));
+      if (await this.probeHealth()) return true;
+    }
+    return false;
+  }
+
+  private async probeHealth(): Promise<Record<string, unknown> | null> {
+    try {
+      const resp = await fetch(`${this.getBaseUrl()}/health`, { signal: AbortSignal.timeout(1200) });
+      if (!resp.ok) return null;
+      return (await resp.json()) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  }
+
+  async getStatus(): Promise<AsrWorkerStatus> {
+    const h = await this.probeHealth();
+    const cfg = this.store.get();
+    if (!h) {
+      return {
+        running: false,
+        engine: 'sherpa-onnx-sense-voice-int8',
+        modelReady: this.isInstalled(),
+        loaded: false,
+        rssMb: 0,
+        idleSec: 0,
+        idleTtlSec: cfg.asrIdleTtlSec,
+      };
+    }
+    return {
+      running: true,
+      pid: typeof h.pid === 'number' ? h.pid : this.proc?.pid,
+      engine: String(h.engine ?? 'sherpa-onnx-sense-voice-int8'),
+      modelReady: Boolean(h.modelReady),
+      loaded: Boolean(h.loaded),
+      rssMb: Number(h.rssMb ?? 0),
+      idleSec: Number(h.idleSec ?? 0),
+      idleTtlSec: Number(h.idleTtlSec ?? cfg.asrIdleTtlSec),
+    };
+  }
+
+  async getProcessInfo(): Promise<RuntimeProcessInfo | null> {
+    const st = await this.getStatus();
+    if (!st.running || !st.pid) return null;
+    return {
+      id: 'asr-worker',
+      kind: 'asr-worker',
+      pid: st.pid,
+      label: st.loaded ? '本地语音引擎 (模型已加载)' : '本地语音引擎 (待机)',
+      status: st.loaded ? 'loaded' : 'standby',
+      startedAt: this.startedAt || Date.now(),
+      idleSec: st.idleSec,
+      rssMb: st.rssMb,
+    };
+  }
+
+  async transcribeWavBase64(audioBase64: string): Promise<{ text: string; durationSec: number; elapsedMs: number; rssMb: number }> {
+    const ok = await this.ensureRunning();
+    if (!ok) {
+      throw new Error('本地语音引擎未就绪（请确认 SenseVoice 模型已部署）');
+    }
+    const resp = await fetch(`${this.getBaseUrl()}/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ audioBase64 }),
+      signal: AbortSignal.timeout(45000),
+    });
+    const json = (await resp.json()) as {
+      text?: string;
+      durationSec?: number;
+      elapsedMs?: number;
+      rssMb?: number;
+      error?: string;
+    };
+    if (!resp.ok) {
+      throw new Error(json.error ?? `ASR 转写失败 (HTTP ${resp.status})`);
+    }
+    return {
+      text: json.text ?? '',
+      durationSec: json.durationSec ?? 0,
+      elapsedMs: json.elapsedMs ?? 0,
+      rssMb: json.rssMb ?? 0,
+    };
+  }
+
+  async unloadModel(): Promise<boolean> {
+    try {
+      const resp = await fetch(`${this.getBaseUrl()}/unload`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(3000),
+      });
+      return resp.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async warmup(): Promise<boolean> {
+    const ok = await this.ensureRunning();
+    if (!ok) return false;
+    try {
+      const resp = await fetch(`${this.getBaseUrl()}/warmup`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(30000),
+      });
+      return resp.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  stopWorker(): void {
+    if (this.proc && this.proc.exitCode === null) {
+      try {
+        this.proc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+    this.proc = null;
+  }
+}

@@ -1,0 +1,336 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import chokidar, { type FSWatcher } from 'chokidar';
+import type { FileSearchHit, FileTreeNode, GitFileStatus } from '@kalicode/shared';
+import type { WorkspaceManager } from '../workspace/manager.js';
+
+const execFileAsync = promisify(execFile);
+
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'build',
+  '.next',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.cache',
+]);
+
+export class FileAndGitService {
+  private watchers = new Map<string, FSWatcher>();
+  private changeListeners = new Set<(workspaceId: string, paths: string[]) => void>();
+
+  constructor(private readonly wsManager: WorkspaceManager) {}
+
+  onFsChanged(cb: (workspaceId: string, paths: string[]) => void): () => void {
+    this.changeListeners.add(cb);
+    return () => this.changeListeners.delete(cb);
+  }
+
+  ensureWatching(workspaceId: string): void {
+    if (this.watchers.has(workspaceId)) return;
+    const ws = this.wsManager.getWorkspace(workspaceId);
+    if (!ws) return;
+
+    let pending = new Set<string>();
+    let timer: NodeJS.Timeout | undefined;
+    const flush = () => {
+      if (pending.size === 0) return;
+      const list = Array.from(pending);
+      pending = new Set();
+      for (const cb of this.changeListeners) cb(workspaceId, list);
+    };
+
+    const watcher = chokidar.watch(ws.path, {
+      ignored: (p) => {
+        const base = path.basename(p);
+        return IGNORED_DIRS.has(base);
+      },
+      ignoreInitial: true,
+      depth: 4,
+    });
+
+    const onEvent = (fullPath: string) => {
+      const rel = path.relative(ws.path, fullPath).replace(/\\/g, '/');
+      pending.add(rel);
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(flush, 350);
+    };
+
+    watcher.on('add', onEvent).on('change', onEvent).on('unlink', onEvent);
+    this.watchers.set(workspaceId, watcher);
+  }
+
+  async closeAllWatchers(): Promise<void> {
+    for (const w of this.watchers.values()) {
+      await w.close().catch(() => {});
+    }
+    this.watchers.clear();
+  }
+
+  async getFileTree(workspaceId: string, maxDepth = 4): Promise<FileTreeNode[]> {
+    const ws = this.wsManager.getWorkspace(workspaceId);
+    if (!ws) throw new Error(`工作区不存在或不符合策略：${workspaceId}`);
+
+    const gitStatuses = new Map<string, string>();
+    for (const item of await this.getGitStatus(workspaceId)) {
+      gitStatuses.set(item.path, item.status);
+    }
+
+    const walk = (dir: string, depth: number): FileTreeNode[] => {
+      if (depth > maxDepth) return [];
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return [];
+      }
+
+      const nodes: FileTreeNode[] = [];
+      for (const entry of entries) {
+        if (IGNORED_DIRS.has(entry.name)) continue;
+        const full = path.join(dir, entry.name);
+        const rel = path.relative(ws.path, full).replace(/\\/g, '/');
+        if (entry.isDirectory()) {
+          nodes.push({
+            name: entry.name,
+            path: rel,
+            type: 'directory',
+            children: walk(full, depth + 1),
+          });
+        } else if (entry.isFile()) {
+          let size: number | undefined;
+          try {
+            size = fs.statSync(full).size;
+          } catch {
+            // ignore
+          }
+          nodes.push({
+            name: entry.name,
+            path: rel,
+            type: 'file',
+            size,
+            gitStatus: gitStatuses.get(rel),
+          });
+        }
+      }
+
+      nodes.sort((a, b) => {
+        if (a.type !== b.type) return a.type === 'directory' ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+      return nodes;
+    };
+
+    return walk(ws.path, 0);
+  }
+
+  readFile(workspaceId: string, relPath: string): { path: string; content: string; size: number; isBinary: boolean } {
+    const ws = this.wsManager.getWorkspace(workspaceId);
+    if (!ws) throw new Error(`工作区不存在：${workspaceId}`);
+    const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, relPath, this.wsManager.getPolicy());
+    const stat = fs.statSync(full);
+    if (!stat.isFile()) throw new Error('目标不是普通文件');
+    if (stat.size > 1024 * 1024) {
+      throw new Error(`文件过大 (${(stat.size / 1024 / 1024).toFixed(1)}MB)，超过在线阅读上限 1MB`);
+    }
+    const buf = fs.readFileSync(full);
+    const isBinary = buf.subarray(0, 512).includes(0);
+    return {
+      path: path.relative(ws.path, full).replace(/\\/g, '/'),
+      content: isBinary ? buf.toString('base64') : buf.toString('utf-8'),
+      size: stat.size,
+      isBinary,
+    };
+  }
+
+  writeFile(workspaceId: string, relPath: string, content: string): { path: string; size: number } {
+    const ws = this.wsManager.getWorkspace(workspaceId);
+    if (!ws) throw new Error(`工作区不存在：${workspaceId}`);
+    if (ws.kind === 'readonly-media') throw new Error('只读工作区禁止写入文件');
+    const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, relPath, this.wsManager.getPolicy());
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, 'utf-8');
+    return {
+      path: path.relative(ws.path, full).replace(/\\/g, '/'),
+      size: Buffer.byteLength(content, 'utf-8'),
+    };
+  }
+
+  createEntry(workspaceId: string, relPath: string, kind: 'file' | 'directory', content = ''): { path: string } {
+    const ws = this.wsManager.getWorkspace(workspaceId);
+    if (!ws) throw new Error(`工作区不存在：${workspaceId}`);
+    if (ws.kind === 'readonly-media') throw new Error('只读工作区禁止创建文件');
+    const clean = relPath.trim().replace(/^\/+/, '');
+    if (!clean) throw new Error('名称不能为空');
+    const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, clean, this.wsManager.getPolicy());
+    if (fs.existsSync(full)) throw new Error(`目标已存在：${clean}`);
+
+    if (kind === 'directory') {
+      fs.mkdirSync(full, { recursive: true });
+    } else {
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf-8');
+    }
+    return { path: path.relative(ws.path, full).replace(/\\/g, '/') };
+  }
+
+  renameEntry(workspaceId: string, fromPath: string, toPath: string): { from: string; to: string } {
+    const ws = this.wsManager.getWorkspace(workspaceId);
+    if (!ws) throw new Error(`工作区不存在：${workspaceId}`);
+    if (ws.kind === 'readonly-media') throw new Error('只读工作区禁止重命名');
+    const policy = this.wsManager.getPolicy();
+    const src = this.wsManager.policyEngine.resolveScopedFile(ws.path, fromPath, policy);
+    const dst = this.wsManager.policyEngine.resolveScopedFile(ws.path, toPath, policy);
+    if (src === ws.path) throw new Error('禁止重命名工作区根目录');
+    if (!fs.existsSync(src)) throw new Error(`源路径不存在：${fromPath}`);
+    if (fs.existsSync(dst)) throw new Error(`目标路径已存在：${toPath}`);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.renameSync(src, dst);
+    return {
+      from: path.relative(ws.path, src).replace(/\\/g, '/'),
+      to: path.relative(ws.path, dst).replace(/\\/g, '/'),
+    };
+  }
+
+  deleteEntry(workspaceId: string, relPath: string): { deleted: string } {
+    const ws = this.wsManager.getWorkspace(workspaceId);
+    if (!ws) throw new Error(`工作区不存在：${workspaceId}`);
+    if (ws.kind === 'readonly-media') throw new Error('只读工作区禁止删除');
+    const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, relPath, this.wsManager.getPolicy());
+    const rel = path.relative(ws.path, full).replace(/\\/g, '/');
+    if (!rel || rel === '.' || rel === '.git' || rel.startsWith('.git/')) {
+      throw new Error('安全保护：禁止删除工作区根目录或 .git 核心目录');
+    }
+    if (!fs.existsSync(full)) throw new Error(`目标不存在：${relPath}`);
+    fs.rmSync(full, { recursive: true, force: true });
+    return { deleted: rel };
+  }
+
+  async searchWorkspace(workspaceId: string, query: string, mode: 'filename' | 'content'): Promise<FileSearchHit[]> {
+    const ws = this.wsManager.getWorkspace(workspaceId);
+    if (!ws) throw new Error(`工作区不存在：${workspaceId}`);
+    const q = query.trim();
+    if (!q) return [];
+
+    if (mode === 'content') {
+      try {
+        const { stdout } = await execFileAsync(
+          'rg',
+          ['--no-heading', '--line-number', '--max-count', '4', '--max-filesize', '512K', '-i', q, '.'],
+          { cwd: ws.path, timeout: 6000, maxBuffer: 512 * 1024 }
+        );
+        const hits: FileSearchHit[] = [];
+        for (const line of stdout.split('\n')) {
+          if (!line.trim()) continue;
+          const first = line.indexOf(':');
+          const second = first >= 0 ? line.indexOf(':', first + 1) : -1;
+          if (first < 0 || second < 0) continue;
+          const filePath = line.slice(0, first).replace(/^\.\//, '');
+          const lineNum = Number(line.slice(first + 1, second));
+          const text = line.slice(second + 1).trim().slice(0, 160);
+          hits.push({ path: filePath, matchType: 'content', line: lineNum, text });
+          if (hits.length >= 60) break;
+        }
+        return hits;
+      } catch {
+        return [];
+      }
+    }
+
+    // Fuzzy filename search across tree
+    const tree = await this.getFileTree(workspaceId, 6);
+    const hits: FileSearchHit[] = [];
+    const ql = q.toLowerCase();
+    const visit = (nodes: FileTreeNode[]) => {
+      for (const n of nodes) {
+        if (n.type === 'file' && n.path.toLowerCase().includes(ql)) {
+          hits.push({ path: n.path, matchType: 'filename' });
+          if (hits.length >= 60) return;
+        }
+        if (n.children) visit(n.children);
+      }
+    };
+    visit(tree);
+    return hits;
+  }
+
+  async getGitStatus(workspaceId: string): Promise<GitFileStatus[]> {
+    const ws = this.wsManager.getWorkspace(workspaceId);
+    if (!ws || !fs.existsSync(path.join(ws.path, '.git'))) return [];
+    try {
+      const { stdout } = await execFileAsync('git', ['status', '--porcelain'], {
+        cwd: ws.path,
+        timeout: 4000,
+      });
+      const result: GitFileStatus[] = [];
+      for (const line of stdout.split('\n')) {
+        if (line.length < 4) continue;
+        const x = line[0];
+        const y = line[1];
+        const filePath = line.slice(3).trim();
+        const status = (x !== ' ' ? x : y) || '?';
+        result.push({
+          path: filePath,
+          status: status === '?' ? 'U' : status,
+          staged: x !== ' ' && x !== '?',
+        });
+      }
+      return result;
+    } catch {
+      return [];
+    }
+  }
+
+  async getGitDiff(workspaceId: string, filePath?: string): Promise<string> {
+    const ws = this.wsManager.getWorkspace(workspaceId);
+    if (!ws || !fs.existsSync(path.join(ws.path, '.git'))) return '';
+    try {
+      const args = ['diff', 'HEAD'];
+      if (filePath) {
+        const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, filePath, this.wsManager.getPolicy());
+        args.push('--', path.relative(ws.path, full));
+      }
+      const { stdout } = await execFileAsync('git', args, {
+        cwd: ws.path,
+        timeout: 5000,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      if (stdout.trim()) return stdout;
+
+      // Fallback for untracked file or unborn HEAD
+      if (filePath) {
+        const read = this.readFile(workspaceId, filePath);
+        if (!read.isBinary) {
+          const lines = read.content.split('\n').map((l) => '+' + l).join('\n');
+          return `--- /dev/null\n+++ b/${read.path}\n@@ -0,0 +1,${read.content.split('\n').length} @@\n${lines}`;
+        }
+      }
+      return '';
+    } catch {
+      // Unborn HEAD fallback
+      try {
+        const args = ['diff'];
+        if (filePath) args.push('--', filePath);
+        const { stdout } = await execFileAsync('git', args, { cwd: ws.path, timeout: 4000 });
+        return stdout;
+      } catch {
+        return '';
+      }
+    }
+  }
+
+  async revertFile(workspaceId: string, filePath: string): Promise<void> {
+    const ws = this.wsManager.getWorkspace(workspaceId);
+    if (!ws || !fs.existsSync(path.join(ws.path, '.git'))) {
+      throw new Error('当前工作区未初始化 Git');
+    }
+    const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, filePath, this.wsManager.getPolicy());
+    const rel = path.relative(ws.path, full);
+    await execFileAsync('git', ['checkout', '--', rel], { cwd: ws.path, timeout: 5000 });
+  }
+}

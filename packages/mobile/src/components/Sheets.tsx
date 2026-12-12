@@ -1,0 +1,737 @@
+﻿import { useEffect, useState } from 'react';
+import {
+  Check,
+  ChevronRight,
+  Copy,
+  Edit3,
+  EyeOff,
+  MessageSquare,
+  Pin,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type {
+  EffortLevel,
+  ExecutionMode,
+  ModelProfile,
+  PolicyValidationResult,
+  SessionRecord,
+  WorkspacePolicy,
+  WorkspaceRecord,
+} from '@kalicode/shared';
+import type { KaliCodeClient } from '../api/client';
+import { MODE_LABELS, platformBridge } from '../platform/bridge';
+
+export type QuickSheetKind = null | 'model' | 'workspace' | 'history';
+
+export const EFFORT_LABELS: Record<EffortLevel, { label: string; hint: string }> = {
+  low: { label: '低', hint: '极速响应' },
+  medium: { label: '中', hint: '均衡' },
+  high: { label: '高', hint: '推荐质量' },
+  max: { label: '极高', hint: '深度推理' },
+};
+
+function SheetFrame({
+  open,
+  title,
+  onClose,
+  children,
+}: {
+  open: boolean;
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <>
+      <div
+        onClick={onClose}
+        className={`fixed top-0 right-0 bottom-0 left-0 bg-black/55 z-40 transition-opacity duration-200 ${
+          open ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        }`}
+      />
+      <section
+        aria-hidden={!open}
+        className={`fixed left-0 right-0 bottom-0 max-h-[84vh] bg-[var(--surface-2)] border-t border-[var(--line-strong)] rounded-t-[24px] z-50 flex flex-col transition-transform duration-300 spring-ease max-w-2xl mx-auto ${
+          open ? 'translate-y-0' : 'translate-y-full pointer-events-none'
+        }`}
+      >
+        <div className="pt-2.5 pb-1 flex justify-center shrink-0">
+          <div className="w-9 h-1 rounded-full bg-[var(--surface-3)]" />
+        </div>
+        <div className="px-5 py-2.5 flex items-center justify-between shrink-0">
+          <h3 className="text-[15px] font-semibold text-[var(--fg)]">{title}</h3>
+          <button
+            type="button"
+            onClick={onClose}
+            className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-[var(--surface-3)] text-[var(--fg-muted)] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="px-4 pb-6 pt-1 overflow-y-auto no-scrollbar flex-1 space-y-5 text-xs">{children}</div>
+      </section>
+    </>
+  );
+}
+
+// 1. Model + Effort Quality + Execution Mode Sheet
+export function ModelEffortModeSheet({
+  open,
+  onClose,
+  models,
+  activeModelId,
+  onSelectModel,
+  activeEffort,
+  onSelectEffort,
+  activeMode,
+  onSelectMode,
+  onManageWorkspace,
+}: {
+  open: boolean;
+  onClose: () => void;
+  models: ModelProfile[];
+  activeModelId: string;
+  onSelectModel: (id: string) => void;
+  activeEffort: EffortLevel;
+  onSelectEffort: (effort: EffortLevel) => void;
+  activeMode: ExecutionMode;
+  onSelectMode: (mode: ExecutionMode) => void;
+  onManageWorkspace?: () => void;
+}) {
+  const currentModel = models.find((m) => m.id === activeModelId) ?? models[0];
+  const effortOptions: EffortLevel[] = currentModel?.effortLevels?.length
+    ? currentModel.effortLevels
+    : ['low', 'high', 'max'];
+  const modeOrder: ExecutionMode[] = ['acceptEdits', 'bypassPermissions', 'plan', 'auto', 'manual'];
+
+  return (
+    <SheetFrame open={open} title="模型、质量与执行模式" onClose={onClose}>
+      <div className="space-y-2">
+        <div className="px-1 text-xs font-medium text-[var(--fg-muted)]">模型</div>
+        <div className="grouped-list">
+          {models.map((m) => {
+            const selected = m.id === activeModelId;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => {
+                  platformBridge.haptic('light');
+                  onSelectModel(m.id);
+                }}
+                className="grouped-row w-full px-4 py-3.5 flex items-center justify-between text-left hover:bg-[var(--surface-2)] transition cursor-pointer"
+              >
+                <div className="min-w-0 pr-3">
+                  <div className="text-[14px] font-medium text-[var(--fg)] flex items-center gap-2">
+                    <span className="truncate">{m.name}</span>
+                    {m.capabilities.image && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-2)] text-[var(--fg-muted)] shrink-0">
+                        识图
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-[var(--fg-muted)] mt-0.5 truncate">{m.description}</div>
+                </div>
+                {selected && <Check className="w-4 h-4 text-[var(--accent)] shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <div className="px-1 text-xs font-medium text-[var(--fg-muted)]">思考质量</div>
+        <div className="grid grid-cols-3 gap-2">
+          {effortOptions.map((lvl) => {
+            const selected = activeEffort === lvl;
+            const meta = EFFORT_LABELS[lvl];
+            return (
+              <button
+                key={lvl}
+                type="button"
+                onClick={() => {
+                  platformBridge.haptic('light');
+                  onSelectEffort(lvl);
+                }}
+                className={`py-2.5 px-2 rounded-xl border text-center transition cursor-pointer pressable ${
+                  selected
+                    ? 'bg-[var(--accent-soft)] border-[var(--accent-line)] text-[var(--fg)]'
+                    : 'bg-[var(--surface-1)] border-[var(--line)] text-[var(--fg-muted)]'
+                }`}
+              >
+                <div className={`text-[13px] font-semibold ${selected ? 'text-[var(--accent)]' : 'text-[var(--fg)]'}`}>
+                  {meta.label}
+                </div>
+                <div className="text-[10px] text-[var(--fg-muted)] mt-0.5">{meta.hint}</div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <div className="px-1 text-xs font-medium text-[var(--fg-muted)]">执行权限模式</div>
+        <div className="grouped-list">
+          {modeOrder.map((m) => {
+            const selected = m === activeMode;
+            const meta = MODE_LABELS[m];
+            return (
+              <button
+                key={m}
+                type="button"
+                onClick={() => {
+                  platformBridge.haptic('light');
+                  onSelectMode(m);
+                }}
+                className="grouped-row w-full px-4 py-3 flex items-center justify-between text-left hover:bg-[var(--surface-2)] transition cursor-pointer"
+              >
+                <div>
+                  <div className="text-[14px] font-medium text-[var(--fg)] flex items-center gap-2">
+                    <span>{meta.label}</span>
+                    <span className="text-[11px] font-mono text-[var(--fg-faint)]">{m}</span>
+                  </div>
+                  <div className="text-[11px] text-[var(--fg-muted)] mt-0.5">{meta.desc}</div>
+                </div>
+                {selected && <Check className="w-4 h-4 text-[var(--accent)] shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {onManageWorkspace && (
+        <div className="grouped-list">
+          <button
+            type="button"
+            onClick={() => {
+              platformBridge.haptic('light');
+              onClose();
+              onManageWorkspace();
+            }}
+            className="w-full px-4 py-3.5 flex items-center justify-between text-left hover:bg-[var(--surface-2)] transition cursor-pointer"
+          >
+            <span className="text-[14px] font-medium text-[var(--fg)]">管理当前项目（重命名 / 置顶 / 删除）</span>
+            <ChevronRight className="w-4 h-4 text-[var(--fg-faint)] shrink-0" />
+          </button>
+        </div>
+      )}
+    </SheetFrame>
+  );
+}
+
+// 2. New / Clone / Import Workspace Sheet
+export function NewWorkspaceSheet({
+  open,
+  onClose,
+  client,
+  policy,
+  onWorkspaceCreated,
+}: {
+  open: boolean;
+  onClose: () => void;
+  client: KaliCodeClient;
+  policy: WorkspacePolicy | null;
+  onWorkspaceCreated: (ws: WorkspaceRecord) => void;
+}) {
+  const [tab, setTab] = useState<'create' | 'clone' | 'import'>('create');
+  const [name, setName] = useState('');
+  const [repoUrl, setRepoUrl] = useState('');
+  const [importPath, setImportPath] = useState('');
+  const [validation, setValidation] = useState<PolicyValidationResult | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  const defaultRoot = policy?.allowedRoots[0] ?? '/home/dev/workspace';
+
+  const handleSubmit = async () => {
+    setBusy(true);
+    setErr('');
+    try {
+      let res: { workspace: WorkspaceRecord };
+      if (tab === 'create') {
+        res = await client.createWorkspace({ action: 'create', parentRoot: defaultRoot, name, gitInit: true });
+      } else if (tab === 'clone') {
+        res = await client.createWorkspace({ action: 'clone', parentRoot: defaultRoot, repoUrl, name: name || undefined });
+      } else {
+        res = await client.createWorkspace({ action: 'import', dirPath: importPath, name: name || undefined });
+      }
+      platformBridge.haptic('medium');
+      setName('');
+      setRepoUrl('');
+      setImportPath('');
+      setValidation(null);
+      onWorkspaceCreated(res.workspace);
+      onClose();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <SheetFrame open={open} title="新建或导入项目" onClose={onClose}>
+      <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--surface-1)] border border-[var(--line)]">
+        {(
+          [
+            ['create', '新建空白'],
+            ['clone', 'Git 克隆'],
+            ['import', '导入目录'],
+          ] as const
+        ).map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            onClick={() => {
+              setTab(k);
+              setErr('');
+              setValidation(null);
+            }}
+            className={`py-2 rounded-lg text-xs font-medium cursor-pointer transition ${
+              tab === k ? 'bg-[var(--surface-3)] text-[var(--fg)]' : 'text-[var(--fg-muted)]'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {err && <div className="p-3 rounded-xl bg-[var(--danger-soft)] text-[var(--danger)]">{err}</div>}
+
+      {tab === 'create' && (
+        <div className="space-y-3">
+          <div className="text-[var(--fg-muted)]">
+            将创建在安全目录 <code className="font-mono text-[var(--fg)]">{defaultRoot}</code> 下并初始化 Git。
+          </div>
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="项目名称，例如 my-app"
+            className="w-full px-3.5 py-3 rounded-xl bg-[var(--surface-1)] border border-[var(--line)] text-sm text-[var(--fg)] focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={busy || !name.trim()}
+            onClick={handleSubmit}
+            className="w-full py-3 rounded-xl bg-[var(--cta-bg)] text-[var(--cta-fg)] text-sm font-medium disabled:opacity-40 cursor-pointer"
+          >
+            {busy ? '创建中...' : '创建并进入'}
+          </button>
+        </div>
+      )}
+
+      {tab === 'clone' && (
+        <div className="space-y-3">
+          <input
+            value={repoUrl}
+            onChange={(e) => setRepoUrl(e.target.value)}
+            placeholder="https://github.com/user/repo.git"
+            className="w-full px-3.5 py-3 rounded-xl bg-[var(--surface-1)] border border-[var(--line)] text-sm text-[var(--fg)] focus:outline-none"
+          />
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="目录名称（可选）"
+            className="w-full px-3.5 py-3 rounded-xl bg-[var(--surface-1)] border border-[var(--line)] text-sm text-[var(--fg)] focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={busy || !repoUrl.trim()}
+            onClick={handleSubmit}
+            className="w-full py-3 rounded-xl bg-[var(--cta-bg)] text-[var(--cta-fg)] text-sm font-medium disabled:opacity-40 cursor-pointer"
+          >
+            {busy ? '克隆中...' : '克隆并进入'}
+          </button>
+        </div>
+      )}
+
+      {tab === 'import' && (
+        <div className="space-y-3">
+          <div className="flex gap-2">
+            <input
+              value={importPath}
+              onChange={(e) => setImportPath(e.target.value)}
+              placeholder="输入绝对路径..."
+              className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-[var(--surface-1)] border border-[var(--line)] font-mono text-xs text-[var(--fg)] focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                if (!importPath.trim()) return;
+                const r = await client.validateWorkspacePath(importPath.trim(), { mustExist: false, kind: 'code' });
+                setValidation(r);
+              }}
+              className="px-3.5 py-2 rounded-xl bg-[var(--surface-3)] text-[var(--fg)] shrink-0 cursor-pointer"
+            >
+              检测
+            </button>
+          </div>
+          {validation && (
+            <div
+              className={`p-3 rounded-xl ${
+                validation.allowed
+                  ? 'bg-[var(--live-soft)] text-[var(--live)]'
+                  : 'bg-[var(--danger-soft)] text-[var(--danger)]'
+              }`}
+            >
+              {validation.allowed ? '路径符合安全白名单规范' : validation.reason}
+            </div>
+          )}
+          <button
+            type="button"
+            disabled={busy || !importPath.trim()}
+            onClick={handleSubmit}
+            className="w-full py-3 rounded-xl bg-[var(--cta-bg)] text-[var(--cta-fg)] text-sm font-medium disabled:opacity-40 cursor-pointer"
+          >
+            {busy ? '导入中...' : '校验并导入'}
+          </button>
+        </div>
+      )}
+    </SheetFrame>
+  );
+}
+
+// 3. Session History Sheet (Scoped to Current Workspace)
+export function SessionHistorySheet({
+  open,
+  onClose,
+  workspaceName,
+  sessions,
+  activeSessionId,
+  onSelectSession,
+  onDeleteSession,
+  onNewSession,
+}: {
+  open: boolean;
+  onClose: () => void;
+  workspaceName: string;
+  sessions: SessionRecord[];
+  activeSessionId: string | null;
+  onSelectSession: (s: SessionRecord) => void;
+  onDeleteSession: (id: string) => void;
+  onNewSession: () => void;
+}) {
+  const nonEmpty = sessions.filter((s) => s.lastSeq > 0 || s.id === activeSessionId);
+
+  return (
+    <SheetFrame open={open} title={`历史对话 · ${workspaceName}`} onClose={onClose}>
+      <button
+        type="button"
+        onClick={() => {
+          onNewSession();
+          onClose();
+        }}
+        className="w-full py-3 rounded-xl bg-[var(--cta-bg)] text-[var(--cta-fg)] text-xs font-semibold cursor-pointer pressable"
+      >
+        开启新对话
+      </button>
+
+      {nonEmpty.length === 0 ? (
+        <div className="py-8 text-center text-[var(--fg-muted)]">当前项目暂无历史对话</div>
+      ) : (
+        <div className="grouped-list">
+          {nonEmpty.map((s) => {
+            const active = s.id === activeSessionId;
+            return (
+              <div key={s.id} className="grouped-row px-4 py-3 flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    platformBridge.haptic('light');
+                    onSelectSession(s);
+                    onClose();
+                  }}
+                  className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                >
+                  <MessageSquare
+                    className={`w-4 h-4 shrink-0 ${active ? 'text-[var(--accent)]' : 'text-[var(--fg-faint)]'}`}
+                  />
+                  <div className="min-w-0">
+                    <div
+                      className={`text-[13px] truncate ${
+                        active ? 'font-semibold text-[var(--fg)]' : 'text-[var(--fg)]'
+                      }`}
+                    >
+                      {s.title}
+                    </div>
+                    <div className="text-[11px] text-[var(--fg-muted)]">
+                      {s.modelProfileId}
+                      {s.effortLevel ? ` · ${EFFORT_LABELS[s.effortLevel]?.label ?? s.effortLevel}` : ''}
+                    </div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDeleteSession(s.id)}
+                  className="p-2 text-[var(--fg-faint)] hover:text-[var(--danger)] cursor-pointer shrink-0"
+                  title="删除对话"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </SheetFrame>
+  );
+}
+
+// 4. Native Workspace Management Sheet (Pin / Rename / Remove / Delete)
+export function WorkspaceManageSheet({
+  workspace,
+  onClose,
+  onTogglePin,
+  onRename,
+  onDelete,
+  onToast,
+}: {
+  workspace: WorkspaceRecord | null;
+  onClose: () => void;
+  onTogglePin: (ws: WorkspaceRecord) => Promise<void>;
+  onRename: (ws: WorkspaceRecord, newName: string, renameDir: boolean) => Promise<void>;
+  onDelete: (ws: WorkspaceRecord, deleteFiles: boolean) => Promise<void>;
+  onToast: (msg: string) => void;
+}) {
+  const [renaming, setRenaming] = useState(false);
+  const [nameDraft, setNameDraft] = useState('');
+  const [renameDir, setRenameDir] = useState(false);
+  const [confirmPurge, setConfirmPurge] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  useEffect(() => {
+    if (workspace) {
+      setNameDraft(workspace.name);
+      setRenaming(false);
+      setRenameDir(false);
+      setConfirmPurge(false);
+      setErr('');
+      setBusy(false);
+    }
+  }, [workspace?.id]);
+
+  const handleRenameSubmit = async () => {
+    if (!workspace || !nameDraft.trim()) return;
+    setBusy(true);
+    setErr('');
+    try {
+      await onRename(workspace, nameDraft.trim(), renameDir);
+      onClose();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '重命名失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteSubmit = async (deleteFiles: boolean) => {
+    if (!workspace) return;
+    setBusy(true);
+    setErr('');
+    try {
+      await onDelete(workspace, deleteFiles);
+      onClose();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '删除失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <SheetFrame open={Boolean(workspace)} title="管理项目" onClose={onClose}>
+      {workspace && (
+        <div className="space-y-4">
+          <div className="grouped-list px-4 py-3 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-[15px] font-semibold text-[var(--fg)] truncate">{workspace.name}</div>
+              <div className="text-[11px] font-mono text-[var(--fg-muted)] truncate mt-0.5">{workspace.path}</div>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                await platformBridge.copyText(workspace.path);
+                platformBridge.haptic('light');
+                onToast('已复制项目路径');
+              }}
+              className="w-9 h-9 rounded-xl bg-[var(--surface-2)] flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg)] shrink-0 cursor-pointer pressable"
+              title="复制路径"
+            >
+              <Copy className="w-4 h-4" />
+            </button>
+          </div>
+
+          {err && <div className="p-3 rounded-xl bg-[var(--danger-soft)] text-[var(--danger)]">{err}</div>}
+
+          <div className="grouped-list">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                platformBridge.haptic('light');
+                await onTogglePin(workspace);
+                onClose();
+              }}
+              className="grouped-row grouped-row-icon w-full px-4 py-3.5 flex items-center justify-between text-left hover:bg-[var(--surface-2)] transition cursor-pointer"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-7 h-7 rounded-lg bg-[var(--surface-2)] flex items-center justify-center shrink-0">
+                  <Pin className="w-4 h-4 text-[var(--fg-muted)]" />
+                </div>
+                <span className="text-[14px] font-medium text-[var(--fg)]">
+                  {workspace.pinned ? '取消置顶' : '置顶项目'}
+                </span>
+              </div>
+              {workspace.pinned && <span className="text-xs text-[var(--accent)]">已置顶</span>}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                platformBridge.haptic('light');
+                setRenaming((v) => !v);
+                setConfirmPurge(false);
+                setErr('');
+              }}
+              className="grouped-row grouped-row-icon w-full px-4 py-3.5 flex items-center justify-between text-left hover:bg-[var(--surface-2)] transition cursor-pointer"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-7 h-7 rounded-lg bg-[var(--surface-2)] flex items-center justify-center shrink-0">
+                  <Edit3 className="w-4 h-4 text-[var(--fg-muted)]" />
+                </div>
+                <span className="text-[14px] font-medium text-[var(--fg)]">重命名项目</span>
+              </div>
+              <ChevronRight
+                className={`w-4 h-4 text-[var(--fg-faint)] transition-transform ${renaming ? 'rotate-90' : ''}`}
+              />
+            </button>
+
+            {renaming && (
+              <div className="grouped-row px-4 py-3.5 space-y-3 bg-[var(--bg)]">
+                <input
+                  autoFocus
+                  value={nameDraft}
+                  onChange={(e) => setNameDraft(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && void handleRenameSubmit()}
+                  placeholder="输入新的项目名称"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--surface-1)] border border-[var(--line)] text-sm text-[var(--fg)] focus:outline-none"
+                />
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-medium text-[var(--fg)]">同步重命名磁盘目录</div>
+                    <div className="text-[11px] text-[var(--fg-muted)]">关闭则仅修改显示名称，不改动目录路径</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      platformBridge.haptic('light');
+                      setRenameDir((v) => !v);
+                    }}
+                    className={`w-11 h-6 rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ${
+                      renameDir ? 'bg-[var(--accent)]' : 'bg-[var(--surface-3)]'
+                    }`}
+                  >
+                    <div
+                      className={`w-5 h-5 rounded-full bg-white transition-transform ${
+                        renameDir ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRenaming(false)}
+                    className="px-3.5 py-2 rounded-xl bg-[var(--surface-2)] text-xs text-[var(--fg)] cursor-pointer"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !nameDraft.trim()}
+                    onClick={() => void handleRenameSubmit()}
+                    className="px-4 py-2 rounded-xl bg-[var(--cta-bg)] text-[var(--cta-fg)] text-xs font-medium disabled:opacity-40 cursor-pointer"
+                  >
+                    {busy ? '保存中...' : '保存名称'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="grouped-list">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                platformBridge.haptic('medium');
+                void handleDeleteSubmit(false);
+              }}
+              className="grouped-row grouped-row-icon w-full px-4 py-3.5 flex items-center justify-between text-left hover:bg-[var(--surface-2)] transition cursor-pointer"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-7 h-7 rounded-lg bg-[var(--surface-2)] flex items-center justify-center shrink-0">
+                  <EyeOff className="w-4 h-4 text-[var(--fg-muted)]" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[14px] font-medium text-[var(--fg)]">移出列表</div>
+                  <div className="text-[11px] text-[var(--fg-muted)]">仅从首页隐藏，完整保留磁盘代码</div>
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                platformBridge.haptic('heavy');
+                setConfirmPurge((v) => !v);
+                setRenaming(false);
+                setErr('');
+              }}
+              className="grouped-row grouped-row-icon w-full px-4 py-3.5 flex items-center justify-between text-left hover:bg-[var(--danger-soft)] transition cursor-pointer"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-7 h-7 rounded-lg bg-[var(--danger-soft)] flex items-center justify-center shrink-0">
+                  <Trash2 className="w-4 h-4 text-[var(--danger)]" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[14px] font-medium text-[var(--danger)]">彻底删除项目</div>
+                  <div className="text-[11px] text-[var(--fg-muted)]">永久删除磁盘目录并清空关联对话</div>
+                </div>
+              </div>
+            </button>
+
+            {confirmPurge && (
+              <div className="grouped-row px-4 py-3.5 space-y-3 bg-[var(--danger-soft)]">
+                <div className="text-xs text-[var(--fg)] leading-relaxed">
+                  确认永久删除 <span className="font-mono font-semibold text-[var(--danger)]">{workspace.path}</span> ？
+                  该操作会终止后台任务、清空本项目全部历史对话且不可恢复。
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmPurge(false)}
+                    className="px-3.5 py-2 rounded-xl bg-[var(--surface-2)] text-xs text-[var(--fg)] cursor-pointer"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleDeleteSubmit(true)}
+                    className="px-4 py-2 rounded-xl bg-[var(--danger)] text-white text-xs font-semibold disabled:opacity-40 cursor-pointer"
+                  >
+                    {busy ? '删除中...' : '确认彻底删除'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </SheetFrame>
+  );
+}

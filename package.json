@@ -1,0 +1,18 @@
+{
+  "name": "kalicode-mobile",
+  "private": true,
+  "version": "0.2.0",
+  "workspaces": [
+    "packages/shared",
+    "packages/daemon",
+    "packages/android-mcp",
+    "packages/mobile"
+  ],
+  "scripts": {
+    "build:shared": "npm -w @kalicode/shared run build",
+    "build:daemon": "npm -w @kalicode/daemon run build",
+    "build:mcp": "npm -w @kalicode/android-mcp run build",
+    "build:mobile": "npm -w @kalicode/mobile run build",
+    "build": "npm run build:shared && npm run build:daemon && npm run build:mcp && npm run build:mobile"
+  }
+}

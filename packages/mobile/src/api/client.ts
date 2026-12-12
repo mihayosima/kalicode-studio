@@ -1,0 +1,439 @@
+import type {
+  AndroidMcpConfig,
+  AsrWorkerStatus,
+  BackgroundPolicy,
+  ClientPreferences,
+  ContextAttachment,
+  DetectedTarget,
+  EffortLevel,
+  ExecutionMode,
+  FileSearchHit,
+  FileTreeNode,
+  GitFileStatus,
+  HostInfo,
+  HostProfile,
+  MediaAttachment,
+  ModalityRouteDecision,
+  ModelProfile,
+  PolicyValidationResult,
+  RuntimeProcessInfo,
+  SessionRecord,
+  SlashCommandInfo,
+  TurnEvent,
+  VoicePostProcessMode,
+  WorkspacePolicy,
+  WorkspaceRecord,
+  WsClientMessage,
+  WsServerMessage,
+} from '@kalicode/shared';
+
+export class KaliCodeClient {
+  private ws: WebSocket | null = null;
+  private wsListeners = new Set<(msg: WsServerMessage) => void>();
+  private statusListeners = new Set<(connected: boolean) => void>();
+  private reconnectTimer: number | null = null;
+  private closedManually = false;
+  private connected = false;
+
+  constructor(private host: HostProfile) {}
+
+  getHost(): HostProfile {
+    return this.host;
+  }
+
+  private apiBase(): string {
+    return this.host.baseUrl.replace(/\/+$/, '');
+  }
+
+  private headers(hasBody: boolean): Record<string, string> {
+    const h: Record<string, string> = {};
+    if (hasBody) h['Content-Type'] = 'application/json';
+    if (this.host.token) h['Authorization'] = `Bearer ${this.host.token}`;
+    return h;
+  }
+
+  async bootstrapLocalTokenIfNeeded(): Promise<string | null> {
+    if (this.host.token) return this.host.token;
+    try {
+      const resp = await fetch(`${this.apiBase()}/api/bootstrap-local`);
+      if (!resp.ok) return null;
+      const data = (await resp.json()) as { token?: string; hostName?: string };
+      if (data.token) {
+        this.host = { ...this.host, token: data.token, name: data.hostName || this.host.name };
+        return data.token;
+      }
+    } catch {
+      // remote host requires manual token
+    }
+    return null;
+  }
+
+  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const resp = await fetch(`${this.apiBase()}${path}`, {
+      ...init,
+      headers: { ...this.headers(init?.body !== undefined), ...(init?.headers as Record<string, string> | undefined) },
+    });
+    const text = await resp.text();
+    let json: unknown = {};
+    try {
+      json = text ? JSON.parse(text) : {};
+    } catch {
+      json = { error: text };
+    }
+    if (!resp.ok) {
+      throw new Error((json as { error?: string })?.error || `HTTP ${resp.status}`);
+    }
+    return json as T;
+  }
+
+  // --- Host & Settings ---
+  getHostInfo(): Promise<HostInfo> {
+    return this.request('/api/host/info');
+  }
+
+  updateHostSettings(patch: {
+    hostName?: string;
+    backgroundPolicy?: BackgroundPolicy;
+    idleSessionTtlMs?: number;
+    maxWarmGlobal?: number;
+    asrIdleTtlSec?: number;
+    androidMcp?: Partial<AndroidMcpConfig>;
+  }): Promise<{ ok: boolean }> {
+    return this.request('/api/host/settings', { method: 'PUT', body: JSON.stringify(patch) });
+  }
+
+  // --- Process Control Center ---
+  listProcesses(): Promise<{ processes: RuntimeProcessInfo[] }> {
+    return this.request('/api/runtime/processes');
+  }
+
+  killProcess(id: string): Promise<{ killed: boolean; processes: RuntimeProcessInfo[] }> {
+    return this.request(`/api/runtime/processes/${encodeURIComponent(id)}/kill`, { method: 'POST', body: '{}' });
+  }
+
+  killAllProcesses(includeAsr = false): Promise<{ killedCount: number; processes: RuntimeProcessInfo[] }> {
+    return this.request('/api/runtime/kill-all', { method: 'POST', body: JSON.stringify({ includeAsr }) });
+  }
+
+  sleepAllProcesses(): Promise<{ slept: number; processes: RuntimeProcessInfo[] }> {
+    return this.request('/api/runtime/sleep-all', { method: 'POST', body: '{}' });
+  }
+
+  reportLifecycle(event: 'foreground' | 'background' | 'task-removed'): Promise<{ ok: boolean }> {
+    return this.request('/api/runtime/client-lifecycle', { method: 'POST', body: JSON.stringify({ event }) });
+  }
+
+  // --- Slash Commands ---
+  listSlashCommands(workspaceId?: string): Promise<{ commands: SlashCommandInfo[] }> {
+    const q = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : '';
+    return this.request(`/api/slash-commands${q}`);
+  }
+
+  // --- Local ASR & Voice Post-Processing ---
+  getVoiceStatus(): Promise<{ status: AsrWorkerStatus }> {
+    return this.request('/api/voice/status');
+  }
+
+  warmupVoice(): Promise<{ ok: boolean; status: AsrWorkerStatus }> {
+    return this.request('/api/voice/warmup', { method: 'POST', body: '{}' });
+  }
+
+  unloadVoice(): Promise<{ unloaded: boolean; status: AsrWorkerStatus }> {
+    return this.request('/api/voice/unload', { method: 'POST', body: '{}' });
+  }
+
+  transcribeVoice(params: {
+    audioBase64: string;
+    workspaceId?: string;
+    clientPrefs?: Partial<ClientPreferences>;
+    postProcessMode?: VoicePostProcessMode;
+  }): Promise<{
+    rawText: string;
+    calibratedText: string;
+    appliedGlossary: Array<{ from: string; to: string }>;
+    llmUsed: boolean;
+    durationSec: number;
+    asrElapsedMs: number;
+    rssMb: number;
+  }> {
+    return this.request('/api/voice/transcribe', { method: 'POST', body: JSON.stringify(params) });
+  }
+
+  calibrateInput(params: {
+    rawText: string;
+    workspaceId?: string;
+    clientPrefs?: Partial<ClientPreferences>;
+    postProcessMode?: VoicePostProcessMode;
+    useLlm?: boolean;
+  }): Promise<{ calibratedText: string; appliedGlossary: Array<{ from: string; to: string }>; llmUsed: boolean }> {
+    return this.request('/api/input/calibrate', { method: 'POST', body: JSON.stringify(params) });
+  }
+
+  // --- Models ---
+  listModels(): Promise<{ models: ModelProfile[] }> {
+    return this.request('/api/models');
+  }
+
+  syncModels(): Promise<{ synced: boolean; count: number; models: ModelProfile[]; error?: string }> {
+    return this.request('/api/models/sync', { method: 'POST', body: '{}' });
+  }
+
+  upsertModel(profile: ModelProfile): Promise<{ models: ModelProfile[] }> {
+    return this.request('/api/models', { method: 'POST', body: JSON.stringify(profile) });
+  }
+
+  deleteModel(id: string): Promise<{ models: ModelProfile[] }> {
+    return this.request(`/api/models/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  // --- Workspaces & Policy ---
+  listWorkspaces(): Promise<{ workspaces: WorkspaceRecord[]; policy: WorkspacePolicy }> {
+    return this.request('/api/workspaces');
+  }
+
+  validateWorkspacePath(
+    path: string,
+    opts?: { mustExist?: boolean; kind?: 'code' | 'readonly-media' }
+  ): Promise<PolicyValidationResult> {
+    return this.request('/api/workspaces/validate-path', {
+      method: 'POST',
+      body: JSON.stringify({ path, ...opts }),
+    });
+  }
+
+  updatePolicy(patch: Partial<WorkspacePolicy>): Promise<{ policy: WorkspacePolicy }> {
+    return this.request('/api/workspaces/policy', { method: 'PUT', body: JSON.stringify(patch) });
+  }
+
+  createWorkspace(params: {
+    action: 'create' | 'import' | 'clone';
+    parentRoot?: string;
+    name?: string;
+    dirPath?: string;
+    repoUrl?: string;
+    gitInit?: boolean;
+    defaultPermissionMode?: ExecutionMode;
+  }): Promise<{ workspace: WorkspaceRecord }> {
+    return this.request('/api/workspaces', { method: 'POST', body: JSON.stringify(params) });
+  }
+
+  updateWorkspace(id: string, patch: Partial<WorkspaceRecord>): Promise<{ workspace: WorkspaceRecord }> {
+    return this.request(`/api/workspaces/${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
+  }
+
+  renameWorkspace(
+    id: string,
+    params: { name: string; renameDir?: boolean }
+  ): Promise<{ workspace: WorkspaceRecord; oldId: string }> {
+    return this.request(`/api/workspaces/${id}/rename`, { method: 'POST', body: JSON.stringify(params) });
+  }
+
+  deleteWorkspace(
+    id: string,
+    deleteFiles = false
+  ): Promise<{ ok: boolean; removedId: string; deletedPath?: string; hiddenPath?: string; policy: WorkspacePolicy }> {
+    return this.request(`/api/workspaces/${id}?deleteFiles=${deleteFiles ? 'true' : 'false'}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // --- Sessions ---
+  listSessions(workspaceId?: string): Promise<{ sessions: SessionRecord[] }> {
+    const q = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : '';
+    return this.request(`/api/sessions${q}`);
+  }
+
+  pruneEmptySessions(workspaceId?: string): Promise<{ removed: number }> {
+    return this.request('/api/sessions/prune-empty', { method: 'POST', body: JSON.stringify({ workspaceId }) });
+  }
+
+  createSession(params: {
+    workspaceId: string;
+    modelProfileId?: string;
+    effortLevel?: EffortLevel;
+    permissionMode?: ExecutionMode;
+    title?: string;
+  }): Promise<{ session: SessionRecord }> {
+    return this.request('/api/sessions', { method: 'POST', body: JSON.stringify(params) });
+  }
+
+  deleteSession(id: string): Promise<{ ok: boolean }> {
+    return this.request(`/api/sessions/${id}`, { method: 'DELETE' });
+  }
+
+  getSessionEvents(id: string, lastSeq = 0): Promise<{ session: SessionRecord; events: TurnEvent[] }> {
+    return this.request(`/api/sessions/${id}/events?lastSeq=${lastSeq}`);
+  }
+
+  sendMessage(
+    sessionId: string,
+    payload: {
+      prompt: string;
+      modelProfileId?: string;
+      effortLevel?: EffortLevel;
+      permissionMode?: ExecutionMode;
+      attachments?: MediaAttachment[];
+      clientPrefs?: Partial<ClientPreferences>;
+    }
+  ): Promise<{
+    accepted: boolean;
+    handledSlash?: string;
+    modelProfileId?: string;
+    effortLevel?: EffortLevel;
+    permissionMode?: ExecutionMode;
+    session: SessionRecord;
+    routeDecisions?: ModalityRouteDecision[];
+  }> {
+    return this.request(`/api/sessions/${sessionId}/messages`, { method: 'POST', body: JSON.stringify(payload) });
+  }
+
+  abortSession(sessionId: string): Promise<{ aborted: boolean }> {
+    return this.request(`/api/sessions/${sessionId}/abort`, { method: 'POST', body: '{}' });
+  }
+
+  evaluateModality(modelProfileId: string, attachment: MediaAttachment): Promise<ModalityRouteDecision> {
+    return this.request('/api/modality/route', {
+      method: 'POST',
+      body: JSON.stringify({ modelProfileId, attachment }),
+    });
+  }
+
+  // --- Full File Manager & Git ---
+  getFileTree(workspaceId: string): Promise<{ tree: FileTreeNode[] }> {
+    return this.request(`/api/workspaces/${workspaceId}/files`);
+  }
+
+  readFile(workspaceId: string, filePath: string): Promise<{ path: string; content: string; size: number; isBinary: boolean }> {
+    return this.request(`/api/workspaces/${workspaceId}/file?path=${encodeURIComponent(filePath)}`);
+  }
+
+  writeFile(workspaceId: string, filePath: string, content: string): Promise<{ path: string; size: number }> {
+    return this.request(`/api/workspaces/${workspaceId}/file`, {
+      method: 'PUT',
+      body: JSON.stringify({ path: filePath, content }),
+    });
+  }
+
+  createFsEntry(workspaceId: string, path: string, kind: 'file' | 'directory', content = ''): Promise<{ path: string }> {
+    return this.request(`/api/workspaces/${workspaceId}/fs/create`, {
+      method: 'POST',
+      body: JSON.stringify({ path, kind, content }),
+    });
+  }
+
+  renameFsEntry(workspaceId: string, from: string, to: string): Promise<{ from: string; to: string }> {
+    return this.request(`/api/workspaces/${workspaceId}/fs/rename`, {
+      method: 'POST',
+      body: JSON.stringify({ from, to }),
+    });
+  }
+
+  deleteFsEntry(workspaceId: string, path: string): Promise<{ deleted: string }> {
+    return this.request(`/api/workspaces/${workspaceId}/fs?path=${encodeURIComponent(path)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  searchFs(workspaceId: string, q: string, mode: 'filename' | 'content'): Promise<{ hits: FileSearchHit[] }> {
+    return this.request(`/api/workspaces/${workspaceId}/fs/search?q=${encodeURIComponent(q)}&mode=${mode}`);
+  }
+
+  getGitStatus(workspaceId: string): Promise<{ files: GitFileStatus[] }> {
+    return this.request(`/api/workspaces/${workspaceId}/git/status`);
+  }
+
+  getGitDiff(workspaceId: string, file?: string): Promise<{ diff: string }> {
+    const q = file ? `?file=${encodeURIComponent(file)}` : '';
+    return this.request(`/api/workspaces/${workspaceId}/git/diff${q}`);
+  }
+
+  revertGitFile(workspaceId: string, file: string): Promise<{ ok: boolean }> {
+    return this.request(`/api/workspaces/${workspaceId}/git/revert`, {
+      method: 'POST',
+      body: JSON.stringify({ file }),
+    });
+  }
+
+  // --- Integrations ---
+  getTargets(): Promise<{
+    targets: DetectedTarget[];
+    debugProxy: { running: boolean; proxyPort: number; targetPort: number | null };
+  }> {
+    return this.request('/api/targets');
+  }
+
+  setDebugProxy(targetPort: number | null): Promise<{ running: boolean; proxyPort: number; targetPort: number | null }> {
+    return this.request('/api/debug-proxy', { method: 'POST', body: JSON.stringify({ targetPort }) });
+  }
+
+  listFeedback(workspaceId?: string): Promise<{ items: ContextAttachment[] }> {
+    const q = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : '';
+    return this.request(`/api/feedback${q}`);
+  }
+
+  deleteFeedback(id: string): Promise<{ ok: boolean }> {
+    return this.request(`/api/feedback/${id}`, { method: 'DELETE' });
+  }
+
+  // --- WebSocket ---
+  onMessage(cb: (msg: WsServerMessage) => void): () => void {
+    this.wsListeners.add(cb);
+    return () => this.wsListeners.delete(cb);
+  }
+
+  onStatus(cb: (connected: boolean) => void): () => void {
+    this.statusListeners.add(cb);
+    return () => this.statusListeners.delete(cb);
+  }
+
+  connectWs(): void {
+    if (!this.host.token) return;
+    this.closedManually = false;
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
+
+    const wsUrl =
+      this.apiBase().replace(/^http:/, 'ws:').replace(/^https:/, 'wss:') +
+      `/ws?token=${encodeURIComponent(this.host.token)}`;
+
+    const ws = new WebSocket(wsUrl);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      this.connected = true;
+      for (const cb of this.statusListeners) cb(true);
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data)) as WsServerMessage;
+        for (const cb of this.wsListeners) cb(msg);
+      } catch {
+        // ignore
+      }
+    };
+    ws.onclose = () => {
+      this.connected = false;
+      for (const cb of this.statusListeners) cb(false);
+      if (!this.closedManually) {
+        this.reconnectTimer = window.setTimeout(() => this.connectWs(), 2000);
+      }
+    };
+    ws.onerror = () => {};
+  }
+
+  sendWs(msg: WsClientMessage): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(msg));
+    }
+  }
+
+  disconnectWs(): void {
+    this.closedManually = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.ws?.close();
+    this.ws = null;
+    this.connected = false;
+  }
+}
