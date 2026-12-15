@@ -59,8 +59,12 @@ export class TerminalBridge {
     onExit: (code: number | null) => void;
   }): string {
     const id = 'pty_' + crypto.randomBytes(5).toString('hex');
-    const cols = String(params.cols ?? 80);
-    const rows = String(params.rows ?? 24);
+    const clampDim = (value: number | undefined, fallback: number): number => {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+      return Math.max(1, Math.min(1000, Math.round(value)));
+    };
+    const cols = String(clampDim(params.cols, 80));
+    const rows = String(clampDim(params.rows, 24));
 
     let proc: ChildProcessWithoutNullStreams;
     if (process.platform === 'linux') {
@@ -78,11 +82,24 @@ export class TerminalBridge {
       });
     }
 
+    proc.stdin.on('error', () => {
+      // ignore EPIPE when the child exits while a write is in flight
+    });
     proc.stdout.on('data', (buf: Buffer) => params.onData(buf.toString('utf-8')));
     proc.stderr.on('data', (buf: Buffer) => params.onData(buf.toString('utf-8')));
-    proc.on('close', (code) => {
+
+    let exited = false;
+    const emitExit = (code: number | null) => {
+      if (exited) return;
+      exited = true;
       this.sessions.delete(id);
       params.onExit(code);
+    };
+    proc.on('error', () => {
+      emitExit(null);
+    });
+    proc.on('close', (code) => {
+      emitExit(code);
     });
 
     this.sessions.set(id, { id, workspaceId: params.workspaceId, startedAt: Date.now(), proc });
@@ -109,7 +126,11 @@ export class TerminalBridge {
   write(ptyId: string, data: string): void {
     const inst = this.sessions.get(ptyId);
     if (!inst || inst.proc.exitCode !== null) return;
-    inst.proc.stdin.write(data);
+    try {
+      inst.proc.stdin.write(data);
+    } catch {
+      // ignore write errors on a closing pty
+    }
   }
 
   close(ptyId: string): void {

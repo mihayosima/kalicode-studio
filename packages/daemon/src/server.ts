@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
@@ -40,6 +41,31 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 function isLoopbackIp(ip?: string): boolean {
   if (!ip) return false;
   return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+}
+
+function isAllowedBrowserOrigin(origin: string): boolean {
+  if (!origin) return false;
+  try {
+    const u = new URL(origin);
+    if (u.protocol === 'capacitor:' || u.protocol === 'ionic:' || u.protocol === 'file:') return true;
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      const h = u.hostname;
+      return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+    }
+  } catch {
+    // invalid origin
+  }
+  return false;
+}
+
+function isTrustedLoopbackRequest(req: {
+  ip?: string;
+  headers: { origin?: string | string[] | undefined };
+}): boolean {
+  if (!isLoopbackIp(req.ip)) return false;
+  const origin = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
+  if (origin && !isAllowedBrowserOrigin(origin)) return false;
+  return true;
 }
 
 const BUILTIN_SLASH_COMMANDS: SlashCommandInfo[] = [
@@ -102,7 +128,11 @@ async function main() {
       done(err as Error, undefined);
     }
   });
-  await app.register(cors, { origin: true });
+  await app.register(cors, {
+    origin: (origin, cb) => {
+      cb(null, Boolean(origin && isAllowedBrowserOrigin(origin)));
+    },
+  });
 
   const webDistDir = process.env.KALICODE_WEB_DIR ?? path.resolve(__dirname, '../../mobile/dist');
   const hasWebDist = fs.existsSync(path.join(webDistDir, 'index.html'));
@@ -121,11 +151,11 @@ async function main() {
     if (urlPath === '/api/health') return;
     // Allow loopback stop-all from Android Notification BroadcastReceiver without storing token in Java
     if (urlPath === '/api/runtime/kill-all-local') {
-      if (!isLoopbackIp(req.ip)) return reply.code(403).send({ error: 'Loopback only' });
+      if (!isTrustedLoopbackRequest(req)) return reply.code(403).send({ error: 'Loopback only' });
       return;
     }
     if (urlPath === '/api/bootstrap-local') {
-      if (!isLoopbackIp(req.ip)) {
+      if (!isTrustedLoopbackRequest(req)) {
         return reply.code(403).send({ error: '仅允许本机 127.0.0.1 自动引导鉴权，远程访问请使用 Bearer Token' });
       }
       return;
@@ -210,7 +240,7 @@ async function main() {
     const { id } = req.params as { id: string };
     let killed = false;
     if (id === 'asr-worker') {
-      asrManager.stopWorker();
+      await asrManager.stopWorker();
       killed = true;
     } else if (id.startsWith('pty_')) {
       terminalBridge.close(id);
@@ -231,7 +261,7 @@ async function main() {
       count += rt.killAll();
     }
     terminalBridge.closeAll();
-    if (includeAsr) asrManager.stopWorker();
+    if (includeAsr) await asrManager.stopWorker();
     const processes = await collectAllProcesses();
     broadcast({ type: 'processes_updated', processes });
     return { killedCount: count, processes };
@@ -457,7 +487,7 @@ async function main() {
       if (body.renameDir) {
         // Close warm CLI processes holding old cwd before renaming directory on disk
         for (const s of turnLog.listSessions(id)) {
-          runtimes.get(s.runtimeId).closeSessionProcess(s.id);
+          runtimes.getOptional(s.runtimeId)?.closeSessionProcess(s.id);
         }
       }
       const res = await wsManager.renameWorkspace(id, body.name ?? '', Boolean(body.renameDir));
@@ -478,7 +508,7 @@ async function main() {
 
       // Stop any running CLI processes belonging to this workspace first
       for (const s of turnLog.listSessions(id)) {
-        runtimes.get(s.runtimeId).closeSessionProcess(s.id);
+        runtimes.getOptional(s.runtimeId)?.closeSessionProcess(s.id);
       }
       const res = wsManager.deleteWorkspace(id, purgeDisk);
       if (purgeDisk) {
@@ -521,16 +551,23 @@ async function main() {
     };
     const ws = wsManager.getWorkspace(body.workspaceId);
     if (!ws) return reply.code(404).send({ error: '工作区不存在或已被策略拦截' });
+    const runtimeId = body.runtimeId ?? ws.defaultRuntime;
+    const runtime = runtimes.getOptional(runtimeId);
+    if (!runtime) return reply.code(400).send({ error: `未注册的运行时：${runtimeId}` });
+    const permissionMode = body.permissionMode ?? ws.defaultPermissionMode;
+    if (!runtime.supportedModes().includes(permissionMode)) {
+      return reply.code(400).send({ error: `不支持的权限模式：${permissionMode}` });
+    }
     wsManager.updateWorkspaceMeta(ws.id, { lastOpenedAt: Date.now() });
     fileService.ensureWatching(ws.id);
 
     const mp = store.getModelProfile(body.modelProfileId ?? ws.defaultModelProfileId);
     const session = turnLog.createSession({
       workspaceId: ws.id,
-      runtimeId: body.runtimeId ?? ws.defaultRuntime,
+      runtimeId,
       modelProfileId: mp.id,
       effortLevel: body.effortLevel ?? ws.defaultEffort ?? mp.defaultEffort ?? 'high',
-      permissionMode: body.permissionMode ?? ws.defaultPermissionMode,
+      permissionMode,
       title: body.title,
     });
     return { session };
@@ -540,7 +577,7 @@ async function main() {
     const { id } = req.params as { id: string };
     const s = turnLog.getSession(id);
     if (s) {
-      runtimes.get(s.runtimeId).closeSessionProcess(id);
+      runtimes.getOptional(s.runtimeId)?.closeSessionProcess(id);
       turnLog.deleteSession(id);
     }
     return { ok: true };
@@ -569,7 +606,7 @@ async function main() {
     const ws = wsManager.getWorkspace(session.workspaceId);
     if (!ws) return reply.code(404).send({ error: '工作区不存在或不符合策略' });
 
-    const rawPrompt = (body.prompt ?? '').trim();
+    const rawPrompt = (typeof body.prompt === 'string' ? body.prompt : '').trim();
 
     if (rawPrompt.startsWith('/effort ')) {
       const targetEffort = rawPrompt.slice(8).trim().toLowerCase() as EffortLevel;
@@ -618,7 +655,9 @@ async function main() {
 
     if (rawPrompt.startsWith('/mode ')) {
       const targetMode = rawPrompt.slice(6).trim() as ExecutionMode;
-      const valid = runtimes.get(session.runtimeId).supportedModes();
+      const slashRuntime = runtimes.getOptional(session.runtimeId);
+      if (!slashRuntime) return reply.code(400).send({ error: `未注册的运行时：${session.runtimeId}` });
+      const valid = slashRuntime.supportedModes();
       if (!valid.includes(targetMode)) {
         turnLog.appendEvent(id, 'slash_notice', {
           command: rawPrompt,
@@ -647,7 +686,7 @@ async function main() {
     }
 
     if (rawPrompt === '/stop') {
-      runtimes.get(session.runtimeId).abortSession(id);
+      runtimes.getOptional(session.runtimeId)?.abortSession(id);
       return { accepted: true, handledSlash: 'stop', session: turnLog.getSession(id) };
     }
 
@@ -659,15 +698,29 @@ async function main() {
 
     let finalPrompt = rawPrompt;
     const routeDecisions = [];
-    if (body.attachments?.length) {
+    if (Array.isArray(body.attachments) && body.attachments.length) {
       const uploadDir = path.join(store.dataDir, 'uploads');
       fs.mkdirSync(uploadDir, { recursive: true });
       const notes: string[] = [];
       for (const att of body.attachments) {
-        let savedPath = att.path;
-        if (att.base64Data && !savedPath) {
-          const safeName = att.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-          savedPath = path.join(uploadDir, `${Date.now()}_${safeName}`);
+        if (!att || typeof att !== 'object') continue;
+        let savedPath: string | undefined;
+        if (typeof att.path === 'string' && att.path.trim()) {
+          try {
+            savedPath = wsManager.policyEngine.resolveScopedFile(ws.path, att.path, wsManager.getPolicy());
+            if (!fs.statSync(savedPath).isFile()) {
+              return reply.code(400).send({ error: '附件路径不是普通文件' });
+            }
+          } catch (err) {
+            return reply.code(400).send({ error: err instanceof Error ? err.message : '附件路径不允许访问' });
+          }
+        } else if (typeof att.base64Data === 'string' && att.base64Data) {
+          const rawName = typeof att.name === 'string' && att.name.trim() ? att.name.trim() : 'attachment';
+          const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100) || 'attachment';
+          savedPath = path.join(
+            uploadDir,
+            `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${safeName}`
+          );
           const rawB64 = att.base64Data.includes(',') ? att.base64Data.split(',')[1] : att.base64Data;
           fs.writeFileSync(savedPath, Buffer.from(rawB64, 'base64'));
         }
@@ -675,12 +728,13 @@ async function main() {
         const decision = modality.evaluateRoute(modelProfile, enriched);
         routeDecisions.push(decision);
         turnLog.appendEvent(id, 'modality_routed', { decision, attachment: enriched });
+        const attName = typeof att.name === 'string' && att.name ? att.name : '附件';
         if (att.kind === 'image' && savedPath) {
           notes.push(`请先使用 Read 工具查看我附加的本地图片文件：${savedPath}`);
-        } else if (att.textContent) {
-          notes.push(`[附件 ${att.name}]\n${att.textContent.slice(0, 6000)}`);
+        } else if (typeof att.textContent === 'string' && att.textContent) {
+          notes.push(`[附件 ${attName}]\n${att.textContent.slice(0, 6000)}`);
         } else if (savedPath) {
-          notes.push(`[附件 ${att.name} (${att.kind}) 路径: ${savedPath}]`);
+          notes.push(`[附件 ${attName} (${att.kind}) 路径: ${savedPath}]`);
         }
       }
       if (notes.length) {
@@ -692,7 +746,8 @@ async function main() {
       return reply.code(400).send({ error: '消息内容不能为空' });
     }
 
-    const rt = runtimes.get(session.runtimeId);
+    const rt = runtimes.getOptional(session.runtimeId);
+    if (!rt) return reply.code(400).send({ error: `未注册的运行时：${session.runtimeId}` });
     void rt
       .enqueueTurn({
         session,
@@ -715,7 +770,7 @@ async function main() {
     const { id } = req.params as { id: string };
     const session = turnLog.getSession(id);
     if (!session) return reply.code(404).send({ error: '会话不存在' });
-    return { aborted: runtimes.get(session.runtimeId).abortSession(id) };
+    return { aborted: runtimes.getOptional(session.runtimeId)?.abortSession(id) ?? false };
   });
 
   // --- Modality Negotiation & Calibration ---
@@ -869,19 +924,22 @@ async function main() {
   });
 
   app.post('/api/feedback', async (req) => {
-    const body = req.body as {
-      source: 'web-console' | 'share-inbound' | 'process-stderr' | 'logcat' | 'manual';
-      title: string;
+    const body = (req.body as {
+      source?: 'web-console' | 'share-inbound' | 'process-stderr' | 'logcat' | 'manual';
+      title?: string;
       summary?: string;
-      content: string;
+      content?: string;
       workspaceId?: string;
-    };
+    } | undefined) ?? {};
+    const content = typeof body.content === 'string' ? body.content : '';
+    const title = typeof body.title === 'string' && body.title.trim() ? body.title : '外部反馈';
+    const summary = typeof body.summary === 'string' ? body.summary : content.slice(0, 120);
     const item = feedbackBus.push({
-      source: body.source ?? 'manual',
-      title: body.title ?? '外部反馈',
-      summary: body.summary ?? body.content.slice(0, 120),
-      content: body.content,
-      workspaceId: body.workspaceId,
+      source: typeof body.source === 'string' ? body.source : 'manual',
+      title,
+      summary,
+      content,
+      workspaceId: typeof body.workspaceId === 'string' ? body.workspaceId : undefined,
     });
     return { item };
   });
@@ -921,6 +979,19 @@ async function main() {
   }
 
   wss.on('connection', async (ws, req) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      let sameOrigin = false;
+      try {
+        sameOrigin = Boolean(req.headers.host && new URL(origin).host === req.headers.host);
+      } catch {
+        sameOrigin = false;
+      }
+      if (!isAllowedBrowserOrigin(origin) && !sameOrigin) {
+        ws.close(4003, 'Forbidden Origin');
+        return;
+      }
+    }
     const url = new URL(req.url ?? '/ws', `http://127.0.0.1:${cfg.port}`);
     const token = url.searchParams.get('token');
     if (token !== store.get().token) {
@@ -1042,7 +1113,7 @@ async function main() {
   const shutdown = async () => {
     targetRegistry.stopPolling();
     runtimes.shutdownAll();
-    asrManager.stopWorker();
+    await asrManager.stopWorker();
     terminalBridge.closeAll();
     await debugProxy.stop();
     await fileService.closeAllWatchers();

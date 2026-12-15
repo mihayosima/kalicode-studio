@@ -169,6 +169,9 @@ export class WorkspaceManager {
     defaultPermissionMode?: ExecutionMode;
   }): Promise<WorkspaceRecord> {
     const kind = params.kind ?? 'code';
+    if (kind !== 'code' && kind !== 'readonly-media') {
+      throw new Error('无效的工作区类型，仅支持 code 或 readonly-media');
+    }
     const check = this.policyEngine.validatePath(params.dirPath, this.getPolicy(), {
       mustExist: true,
       kind,
@@ -253,12 +256,31 @@ export class WorkspaceManager {
 
   updateWorkspaceMeta(
     id: string,
-    patch: Partial<Pick<WorkspaceRecord, 'name' | 'pinned' | 'lastOpenedAt' | 'defaultModelProfileId' | 'defaultEffort' | 'defaultPermissionMode' | 'defaultRuntime'>>
+    patch: Partial<Pick<WorkspaceRecord, 'name' | 'pinned' | 'lastOpenedAt' | 'defaultModelProfileId' | 'defaultEffort' | 'defaultPermissionMode' | 'defaultRuntime'>> | Record<string, unknown>
   ): WorkspaceRecord {
     const cfg = this.store.get();
     const existing = cfg.workspaces[id];
     if (!existing) throw new Error(`工作区不存在：${id}`);
-    const updated: WorkspaceRecord = { ...existing, ...patch };
+
+    // Only whitelisted metadata fields may be patched; never allow id/path/kind mutation.
+    const raw = patch as Record<string, unknown>;
+    const safe: Partial<Pick<WorkspaceRecord, 'name' | 'pinned' | 'lastOpenedAt' | 'defaultModelProfileId' | 'defaultEffort' | 'defaultPermissionMode' | 'defaultRuntime'>> = {};
+    if (typeof raw.name === 'string' && raw.name.trim()) safe.name = raw.name.trim();
+    if (typeof raw.pinned === 'boolean') safe.pinned = raw.pinned;
+    if (typeof raw.lastOpenedAt === 'number' && Number.isFinite(raw.lastOpenedAt)) safe.lastOpenedAt = raw.lastOpenedAt;
+    if (typeof raw.defaultModelProfileId === 'string') safe.defaultModelProfileId = raw.defaultModelProfileId;
+    if (typeof raw.defaultEffort === 'string' && ['low', 'medium', 'high', 'max'].includes(raw.defaultEffort)) {
+      safe.defaultEffort = raw.defaultEffort as WorkspaceRecord['defaultEffort'];
+    }
+    if (
+      typeof raw.defaultPermissionMode === 'string' &&
+      ['plan', 'acceptEdits', 'bypassPermissions', 'auto', 'manual', 'dontAsk'].includes(raw.defaultPermissionMode)
+    ) {
+      safe.defaultPermissionMode = raw.defaultPermissionMode as ExecutionMode;
+    }
+    if (typeof raw.defaultRuntime === 'string' && raw.defaultRuntime.trim()) safe.defaultRuntime = raw.defaultRuntime.trim();
+
+    const updated: WorkspaceRecord = { ...existing, ...safe };
     this.store.update({
       workspaces: {
         ...cfg.workspaces,

@@ -48,28 +48,75 @@ function isSameOrChild(candidate: string, parent: string): boolean {
   return c === p || c.startsWith(p + path.sep);
 }
 
+function lstatOrNull(p: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(p);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw err;
+  }
+}
+
+const MAX_SYMLINK_DEPTH = 40;
+
 /**
- * Resolves realpath even if the leaf directory doesn't exist yet
- * (resolving the deepest existing ancestor so symlinks cannot escape).
+ * Resolves realpath even if the leaf directory doesn't exist yet.
+ * Resolves symlinks component-by-component (including dangling symlinks),
+ * so a symlink can never be mistaken for an ordinary in-workspace path.
  */
 export function resolveCanonicalPath(targetPath: string): { realPath: string; exists: boolean; symlinked: boolean } {
   const normalized = normalizePath(targetPath);
-  if (fs.existsSync(normalized)) {
-    const real = normalizePath(fs.realpathSync(normalized));
-    return { realPath: real, exists: true, symlinked: real !== normalized };
+  let segments = normalized.split(path.sep).filter(Boolean);
+  let current: string = path.sep;
+  let symlinked = false;
+  let symlinkCount = 0;
+
+  while (segments.length > 0) {
+    const seg = segments.shift()!;
+    if (seg === '.' || seg === '') continue;
+    if (seg === '..') {
+      current = path.dirname(current);
+      continue;
+    }
+
+    const next = path.join(current, seg);
+    const st = lstatOrNull(next);
+    if (!st) {
+      const restPath = normalizePath(path.join(current, seg, ...segments));
+      return { realPath: restPath, exists: false, symlinked };
+    }
+
+    if (st.isSymbolicLink()) {
+      symlinked = true;
+      symlinkCount++;
+      if (symlinkCount > MAX_SYMLINK_DEPTH) {
+        throw new Error(`符号链接层级过多：${targetPath}`);
+      }
+      let linkTarget: string;
+      try {
+        linkTarget = fs.readlinkSync(next);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          return { realPath: normalizePath(path.join(current, seg, ...segments)), exists: false, symlinked };
+        }
+        throw err;
+      }
+      const resolvedTarget = path.isAbsolute(linkTarget) ? linkTarget : path.resolve(current, linkTarget);
+      const targetSegments = normalizePath(resolvedTarget).split(path.sep).filter(Boolean);
+      segments = [...targetSegments, ...segments];
+      current = path.sep;
+      continue;
+    }
+
+    if (!st.isDirectory() && segments.length > 0) {
+      return { realPath: normalizePath(path.join(next, ...segments)), exists: false, symlinked };
+    }
+    current = next;
   }
 
-  const missingSegments: string[] = [];
-  let cursor = normalized;
-  while (!fs.existsSync(cursor)) {
-    const parent = path.dirname(cursor);
-    if (parent === cursor) break;
-    missingSegments.unshift(path.basename(cursor));
-    cursor = parent;
-  }
-  const baseReal = fs.existsSync(cursor) ? normalizePath(fs.realpathSync(cursor)) : cursor;
-  const realPath = normalizePath(path.join(baseReal, ...missingSegments));
-  return { realPath, exists: false, symlinked: realPath !== normalized };
+  return { realPath: normalizePath(current), exists: true, symlinked };
 }
 
 export class WorkspacePolicyEngine {
@@ -86,7 +133,14 @@ export class WorkspacePolicyEngine {
       };
     }
 
-    const kind = opts?.kind ?? 'code';
+    const kind = String(opts?.kind ?? 'code');
+    if (kind !== 'code' && kind !== 'readonly-media') {
+      return {
+        allowed: false,
+        code: 'INVALID_PATH',
+        reason: '工作区类型非法，仅支持 code 或 readonly-media',
+      };
+    }
     const inputNorm = normalizePath(rawPath.trim());
     const { realPath, exists, symlinked } = resolveCanonicalPath(inputNorm);
 
@@ -185,28 +239,74 @@ export class WorkspacePolicyEngine {
     };
   }
 
+  private findDeniedPath(realPath: string, policy: WorkspacePolicy): string | null {
+    for (const denied of policy.hardDeniedPaths) {
+      if (!denied || !denied.trim()) continue;
+      const raw = normalizePath(denied);
+      if (raw === path.sep) continue;
+      const canonical = resolveCanonicalPath(denied).realPath;
+      if (isSameOrChild(realPath, raw) || isSameOrChild(realPath, canonical)) return denied;
+    }
+    for (const denied of policy.deniedPaths) {
+      if (!denied || !denied.trim()) continue;
+      const raw = normalizePath(denied);
+      const canonical = resolveCanonicalPath(denied).realPath;
+      if (isSameOrChild(realPath, raw) || isSameOrChild(realPath, canonical)) return denied;
+    }
+    return null;
+  }
+
   /**
    * Ensures a file path accessed within an active workspace never escapes workspace.realPath
-   * nor enters any denied path.
+   * nor enters any denied path. Symlinks (including dangling symlinks) are resolved first.
    */
   resolveScopedFile(workspaceRealPath: string, relativeOrAbsPath: string, policy: WorkspacePolicy): string {
+    if (!relativeOrAbsPath || typeof relativeOrAbsPath !== 'string') {
+      throw new Error('文件路径无效');
+    }
+    const workspaceNorm = normalizePath(workspaceRealPath);
     const candidate = path.isAbsolute(relativeOrAbsPath)
       ? relativeOrAbsPath
-      : path.join(workspaceRealPath, relativeOrAbsPath);
+      : path.join(workspaceNorm, relativeOrAbsPath);
     const { realPath } = resolveCanonicalPath(candidate);
 
-    if (!isSameOrChild(realPath, workspaceRealPath)) {
+    if (!isSameOrChild(realPath, workspaceNorm)) {
       throw new Error(`路径越界拒绝访问：${relativeOrAbsPath}`);
     }
 
-    for (const denied of [...policy.hardDeniedPaths, ...policy.deniedPaths]) {
-      const d = normalizePath(denied);
-      if (d === path.sep) continue;
-      if (isSameOrChild(realPath, d)) {
-        throw new Error(`路径命中黑名单拒绝访问：${d}`);
-      }
+    const denied = this.findDeniedPath(realPath, policy);
+    if (denied) {
+      throw new Error(`路径命中黑名单拒绝访问：${denied}`);
     }
 
     return realPath;
+  }
+
+  /**
+   * Resolves an entry path (directory entry) inside the workspace without following
+   * the leaf symlink. Useful for rename/delete so operations affect the link itself.
+   */
+  resolveScopedEntry(workspaceRealPath: string, relativeOrAbsPath: string, policy: WorkspacePolicy): string {
+    if (!relativeOrAbsPath || typeof relativeOrAbsPath !== 'string') {
+      throw new Error('文件路径无效');
+    }
+    const workspaceNorm = normalizePath(workspaceRealPath);
+    const joined = path.isAbsolute(relativeOrAbsPath)
+      ? normalizePath(relativeOrAbsPath)
+      : normalizePath(path.join(workspaceNorm, relativeOrAbsPath));
+    const parentReal = resolveCanonicalPath(path.dirname(joined)).realPath;
+    const leaf = path.basename(joined);
+    if (!leaf || leaf === '.' || leaf === '..') {
+      throw new Error('文件路径无效');
+    }
+    const entryPath = normalizePath(path.join(parentReal, leaf));
+    if (!isSameOrChild(entryPath, workspaceNorm)) {
+      throw new Error(`路径越界拒绝访问：${relativeOrAbsPath}`);
+    }
+    const denied = this.findDeniedPath(entryPath, policy);
+    if (denied) {
+      throw new Error(`路径命中黑名单拒绝访问：${denied}`);
+    }
+    return entryPath;
   }
 }

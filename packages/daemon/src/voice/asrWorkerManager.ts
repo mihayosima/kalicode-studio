@@ -6,6 +6,7 @@ import type { ConfigStore } from '../config/store.js';
 export class AsrWorkerManager {
   private proc: ChildProcess | null = null;
   private startedAt = 0;
+  private starting: Promise<boolean> | null = null;
   private readonly workerScript: string;
   private readonly modelDir: string;
   private readonly pylibsDir: string;
@@ -29,12 +30,20 @@ export class AsrWorkerManager {
   }
 
   async ensureRunning(): Promise<boolean> {
+    if (this.starting) return this.starting;
+    this.starting = this.ensureRunningInternal().finally(() => {
+      this.starting = null;
+    });
+    return this.starting;
+  }
+
+  private async ensureRunningInternal(): Promise<boolean> {
     const health = await this.probeHealth();
     if (health) return true;
     if (!fs.existsSync(this.workerScript)) return false;
 
     const cfg = this.store.get();
-    this.proc = spawn('python3', [this.workerScript], {
+    const proc = spawn('python3', [this.workerScript], {
       env: {
         ...process.env,
         PYTHONPATH: this.pylibsDir,
@@ -44,14 +53,21 @@ export class AsrWorkerManager {
       },
       stdio: 'ignore',
     });
+    this.proc = proc;
     this.startedAt = Date.now();
-    this.proc.on('close', () => {
-      this.proc = null;
+    let spawnFailed = false;
+    proc.on('error', () => {
+      spawnFailed = true;
+      if (this.proc === proc) this.proc = null;
+    });
+    proc.on('close', () => {
+      if (this.proc === proc) this.proc = null;
     });
 
     for (let i = 0; i < 20; i++) {
       await new Promise((r) => setTimeout(r, 200));
       if (await this.probeHealth()) return true;
+      if (spawnFailed) return false;
     }
     return false;
   }
@@ -162,14 +178,27 @@ export class AsrWorkerManager {
     }
   }
 
-  stopWorker(): void {
-    if (this.proc && this.proc.exitCode === null) {
+  async stopWorker(): Promise<void> {
+    const proc = this.proc;
+    this.proc = null;
+    if (proc && proc.exitCode === null) {
       try {
-        this.proc.kill('SIGTERM');
+        proc.kill('SIGTERM');
+        return;
+      } catch {
+        // fall through to probe/kill by pid
+      }
+    }
+    // Also handle a worker that was discovered via health probe (no local child handle,
+    // e.g. leftover worker from a previous daemon process).
+    const health = await this.probeHealth();
+    const pid = typeof health?.pid === 'number' ? health.pid : null;
+    if (pid && pid > 1 && pid !== process.pid) {
+      try {
+        process.kill(pid, 'SIGTERM');
       } catch {
         // ignore
       }
     }
-    this.proc = null;
   }
 }

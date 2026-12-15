@@ -1,28 +1,18 @@
 #!/usr/bin/env node
 /**
- * KaliCode Android Bridge MCP Server — Extensible Framework Skeleton
- * Implements standard MCP JSON-RPC 2.0 over stdio with Tier 1 / 2 / 3 capability gating.
- * Add concrete Android tools incrementally by registering AndroidCapabilityTool plugins.
+ * KaliCode Android Bridge MCP Server
+ * Standard MCP JSON-RPC 2.0 over stdio backed by the local dual-channel bridge:
+ *   - Channel A (:8790): KaliCode Android App Native Bridge
+ *   - Channel B (:8791): Android Host Root Daemon (app_process)
  */
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import readline from 'node:readline';
 import type { AndroidMcpConfig } from '@kalicode/shared';
+import { loadMcpConfig } from './bridgeClient.js';
+import { createTier1Tools } from './tools/tier1.js';
+import { createTier2Tools } from './tools/tier2.js';
+import { createTier3Tools } from './tools/tier3.js';
 import { AndroidToolRegistry, type AndroidCapabilityTier } from './types.js';
-
-function loadMcpConfig(): AndroidMcpConfig {
-  const cfgPath = path.join(os.homedir(), '.kalicode', 'config.json');
-  try {
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { androidMcp?: AndroidMcpConfig };
-      if (parsed.androidMcp) return parsed.androidMcp;
-    }
-  } catch {
-    // ignore
-  }
-  return { enabled: false, tier1Readonly: true, tier2AppLink: false, tier3UiControl: false };
-}
+import { enforceResultBudget, truncateString, HARD_OUTPUT_CHARS } from './output.js';
 
 function getEnabledTiers(cfg: AndroidMcpConfig): Set<AndroidCapabilityTier> {
   const set = new Set<AndroidCapabilityTier>();
@@ -34,38 +24,18 @@ function getEnabledTiers(cfg: AndroidMcpConfig): Set<AndroidCapabilityTier> {
 }
 
 const registry = new AndroidToolRegistry();
+registry.registerAll(createTier1Tools(registry, () => getEnabledTiers(loadMcpConfig())));
+registry.registerAll(createTier2Tools());
+registry.registerAll(createTier3Tools());
 
-// Built-in Tier 1 health/probe tool (validates MCP plumbing & tier config)
-registry.register({
-  name: 'android_bridge_status',
-  tier: 'tier1-readonly',
-  description: 'Inspect KaliCode Android Bridge MCP framework status and enabled capability tiers.',
-  inputSchema: { type: 'object', properties: {} },
-  async execute() {
-    const cfg = loadMcpConfig();
-    const tiers = Array.from(getEnabledTiers(cfg));
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(
-            {
-              bridge: 'kalicode-android-mcp',
-              version: '0.1.0-skeleton',
-              user: os.userInfo().username,
-              uid: typeof process.getuid === 'function' ? process.getuid() : -1,
-              enabled: cfg.enabled,
-              enabledTiers: tiers,
-              registeredTools: registry.list(getEnabledTiers(cfg)).map((t) => t.name),
-            },
-            null,
-            2
-          ),
-        },
-      ],
-    };
-  },
-});
+interface JsonRpcRequest {
+  id?: string | number;
+  method?: string;
+  params?: {
+    name?: unknown;
+    arguments?: Record<string, unknown>;
+  };
+}
 
 function sendJsonRpc(msg: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
@@ -75,9 +45,9 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', async (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
-  let req: { id?: string | number; method?: string; params?: Record<string, unknown> };
+  let req: JsonRpcRequest;
   try {
-    req = JSON.parse(trimmed);
+    req = JSON.parse(trimmed) as JsonRpcRequest;
   } catch {
     return;
   }
@@ -89,13 +59,17 @@ rl.on('line', async (line) => {
       result: {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'kalicode-android-mcp', version: '0.1.0' },
+        serverInfo: { name: 'kalicode-android-mcp', version: '0.2.0' },
       },
     });
     return;
   }
 
   if (req.method === 'notifications/initialized') return;
+  if (req.method === 'ping') {
+    sendJsonRpc({ id, result: {} });
+    return;
+  }
 
   if (req.method === 'tools/list') {
     const enabled = getEnabledTiers(loadMcpConfig());
@@ -110,7 +84,7 @@ rl.on('line', async (line) => {
 
   if (req.method === 'tools/call') {
     const name = String(req.params?.name ?? '');
-    const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
+    const args = (req.params?.arguments ?? {}) as Record<string, any>;
     const enabled = getEnabledTiers(loadMcpConfig());
     const tool = registry.get(name);
     if (!tool || !enabled.has(tool.tier)) {
@@ -118,21 +92,30 @@ rl.on('line', async (line) => {
         id,
         result: {
           isError: true,
-          content: [{ type: 'text', text: `Android Bridge tool "${name}" is not enabled in current tier policy.` }],
+          content: [
+            {
+              type: 'text',
+              text: `Android Bridge tool "${name}" is not enabled in current tier policy (enable it in KaliCode Settings → Android MCP).`,
+            },
+          ],
         },
       });
       return;
     }
     try {
       const result = await tool.execute(args);
-      sendJsonRpc({ id, result });
+      sendJsonRpc({ id, result: enforceResultBudget(result, HARD_OUTPUT_CHARS) });
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
       sendJsonRpc({
         id,
-        result: {
-          isError: true,
-          content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
-        },
+        result: enforceResultBudget(
+          {
+            isError: true,
+            content: [{ type: 'text', text: truncateString(message, 2000).text }],
+          },
+          HARD_OUTPUT_CHARS
+        ),
       });
     }
     return;

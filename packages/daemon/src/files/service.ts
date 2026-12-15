@@ -8,6 +8,31 @@ import type { WorkspaceManager } from '../workspace/manager.js';
 
 const execFileAsync = promisify(execFile);
 
+function lstatExists(p: string): boolean {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    throw err;
+  }
+}
+
+function parseGitPorcelainPath(rawPath: string): string {
+  const arrowIdx = rawPath.lastIndexOf(' -> ');
+  const candidate = arrowIdx >= 0 ? rawPath.slice(arrowIdx + 4) : rawPath;
+  const trimmed = candidate.replace(/\r$/, '');
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      return JSON.parse(trimmed) as string;
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
 const IGNORED_DIRS = new Set([
   'node_modules',
   '.git',
@@ -167,8 +192,10 @@ export class FileAndGitService {
     if (ws.kind === 'readonly-media') throw new Error('只读工作区禁止创建文件');
     const clean = relPath.trim().replace(/^\/+/, '');
     if (!clean) throw new Error('名称不能为空');
-    const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, clean, this.wsManager.getPolicy());
-    if (fs.existsSync(full)) throw new Error(`目标已存在：${clean}`);
+    const policy = this.wsManager.getPolicy();
+    const entry = this.wsManager.policyEngine.resolveScopedEntry(ws.path, clean, policy);
+    if (lstatExists(entry)) throw new Error(`目标已存在：${clean}`);
+    const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, clean, policy);
 
     if (kind === 'directory') {
       fs.mkdirSync(full, { recursive: true });
@@ -184,11 +211,11 @@ export class FileAndGitService {
     if (!ws) throw new Error(`工作区不存在：${workspaceId}`);
     if (ws.kind === 'readonly-media') throw new Error('只读工作区禁止重命名');
     const policy = this.wsManager.getPolicy();
-    const src = this.wsManager.policyEngine.resolveScopedFile(ws.path, fromPath, policy);
-    const dst = this.wsManager.policyEngine.resolveScopedFile(ws.path, toPath, policy);
-    if (src === ws.path) throw new Error('禁止重命名工作区根目录');
-    if (!fs.existsSync(src)) throw new Error(`源路径不存在：${fromPath}`);
-    if (fs.existsSync(dst)) throw new Error(`目标路径已存在：${toPath}`);
+    const src = this.wsManager.policyEngine.resolveScopedEntry(ws.path, fromPath, policy);
+    const dst = this.wsManager.policyEngine.resolveScopedEntry(ws.path, toPath, policy);
+    if (path.resolve(src) === path.resolve(ws.path)) throw new Error('禁止重命名工作区根目录');
+    if (!lstatExists(src)) throw new Error(`源路径不存在：${fromPath}`);
+    if (lstatExists(dst)) throw new Error(`目标路径已存在：${toPath}`);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.renameSync(src, dst);
     return {
@@ -201,13 +228,18 @@ export class FileAndGitService {
     const ws = this.wsManager.getWorkspace(workspaceId);
     if (!ws) throw new Error(`工作区不存在：${workspaceId}`);
     if (ws.kind === 'readonly-media') throw new Error('只读工作区禁止删除');
-    const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, relPath, this.wsManager.getPolicy());
+    const full = this.wsManager.policyEngine.resolveScopedEntry(ws.path, relPath, this.wsManager.getPolicy());
     const rel = path.relative(ws.path, full).replace(/\\/g, '/');
     if (!rel || rel === '.' || rel === '.git' || rel.startsWith('.git/')) {
       throw new Error('安全保护：禁止删除工作区根目录或 .git 核心目录');
     }
-    if (!fs.existsSync(full)) throw new Error(`目标不存在：${relPath}`);
-    fs.rmSync(full, { recursive: true, force: true });
+    if (!lstatExists(full)) throw new Error(`目标不存在：${relPath}`);
+    const st = fs.lstatSync(full);
+    if (st.isSymbolicLink()) {
+      fs.unlinkSync(full);
+    } else {
+      fs.rmSync(full, { recursive: true, force: true });
+    }
     return { deleted: rel };
   }
 
@@ -221,7 +253,7 @@ export class FileAndGitService {
       try {
         const { stdout } = await execFileAsync(
           'rg',
-          ['--no-heading', '--line-number', '--max-count', '4', '--max-filesize', '512K', '-i', q, '.'],
+          ['--no-heading', '--line-number', '--max-count', '4', '--max-filesize', '512K', '-i', '--', q, '.'],
           { cwd: ws.path, timeout: 6000, maxBuffer: 512 * 1024 }
         );
         const hits: FileSearchHit[] = [];
@@ -272,7 +304,7 @@ export class FileAndGitService {
         if (line.length < 4) continue;
         const x = line[0];
         const y = line[1];
-        const filePath = line.slice(3).trim();
+        const filePath = parseGitPorcelainPath(line.slice(3));
         const status = (x !== ' ' ? x : y) || '?';
         result.push({
           path: filePath,
@@ -289,12 +321,14 @@ export class FileAndGitService {
   async getGitDiff(workspaceId: string, filePath?: string): Promise<string> {
     const ws = this.wsManager.getWorkspace(workspaceId);
     if (!ws || !fs.existsSync(path.join(ws.path, '.git'))) return '';
+    let relPath: string | undefined;
+    if (filePath) {
+      const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, filePath, this.wsManager.getPolicy());
+      relPath = path.relative(ws.path, full);
+    }
     try {
       const args = ['diff', 'HEAD'];
-      if (filePath) {
-        const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, filePath, this.wsManager.getPolicy());
-        args.push('--', path.relative(ws.path, full));
-      }
+      if (relPath) args.push('--', relPath);
       const { stdout } = await execFileAsync('git', args, {
         cwd: ws.path,
         timeout: 5000,
@@ -303,8 +337,8 @@ export class FileAndGitService {
       if (stdout.trim()) return stdout;
 
       // Fallback for untracked file or unborn HEAD
-      if (filePath) {
-        const read = this.readFile(workspaceId, filePath);
+      if (relPath) {
+        const read = this.readFile(workspaceId, relPath);
         if (!read.isBinary) {
           const lines = read.content.split('\n').map((l) => '+' + l).join('\n');
           return `--- /dev/null\n+++ b/${read.path}\n@@ -0,0 +1,${read.content.split('\n').length} @@\n${lines}`;
@@ -315,7 +349,7 @@ export class FileAndGitService {
       // Unborn HEAD fallback
       try {
         const args = ['diff'];
-        if (filePath) args.push('--', filePath);
+        if (relPath) args.push('--', relPath);
         const { stdout } = await execFileAsync('git', args, { cwd: ws.path, timeout: 4000 });
         return stdout;
       } catch {
@@ -329,6 +363,7 @@ export class FileAndGitService {
     if (!ws || !fs.existsSync(path.join(ws.path, '.git'))) {
       throw new Error('当前工作区未初始化 Git');
     }
+    if (ws.kind === 'readonly-media') throw new Error('只读工作区禁止还原文件');
     const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, filePath, this.wsManager.getPolicy());
     const rel = path.relative(ws.path, full);
     await execFileAsync('git', ['checkout', '--', rel], { cwd: ws.path, timeout: 5000 });

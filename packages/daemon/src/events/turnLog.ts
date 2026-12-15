@@ -205,10 +205,9 @@ export class TurnLogStore {
     session.updatedAt = ev.timestamp;
     this.sessions.set(sessionId, session);
 
+    const cached = this.loadEvents(sessionId);
     const filePath = this.getEventFilePath(sessionId);
     fs.appendFileSync(filePath, JSON.stringify(ev) + '\n', 'utf-8');
-
-    const cached = this.loadEvents(sessionId);
     cached.push(ev);
     if (cached.length > 2000) cached.shift();
 

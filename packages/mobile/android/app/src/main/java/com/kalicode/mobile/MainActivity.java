@@ -1,23 +1,17 @@
 package com.kalicode.mobile;
 
 import android.graphics.Color;
-import android.graphics.Rect;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
-import android.widget.FrameLayout;
 
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
     public static volatile boolean immersiveFullscreen = true;
     public static volatile boolean currentDarkTheme = true;
-
-    private View contentChild;
-    private int usableHeightPrevious = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -31,7 +25,6 @@ public class MainActivity extends BridgeActivity {
         }
 
         applySystemBarAppearance(currentDarkTheme, immersiveFullscreen);
-        installFullscreenKeyboardResizeFix();
     }
 
     @Override
@@ -82,35 +75,6 @@ public class MainActivity extends BridgeActivity {
                 }
                 decor.setSystemUiVisibility(flags);
             } catch (Exception ignored) {
-            }
-        });
-    }
-
-    /**
-     * Fixes Android's classic bug (AndroidBug5497) where adjustResize stops working
-     * when FLAG_FULLSCREEN / immersive mode is active, ensuring the bottom composer
-     * always rises cleanly above the soft keyboard.
-     */
-    private void installFullscreenKeyboardResizeFix() {
-        FrameLayout content = findViewById(android.R.id.content);
-        if (content == null || content.getChildCount() == 0) return;
-        contentChild = content.getChildAt(0);
-        contentChild.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
-            Rect r = new Rect();
-            contentChild.getWindowVisibleDisplayFrame(r);
-            int usableHeightNow = r.bottom - r.top;
-            if (usableHeightNow != usableHeightPrevious) {
-                int rootHeight = contentChild.getRootView().getHeight();
-                int diff = rootHeight - usableHeightNow;
-                ViewGroup.LayoutParams lp = contentChild.getLayoutParams();
-                if (diff > rootHeight / 4) {
-                    // Keyboard is visible
-                    lp.height = usableHeightNow;
-                } else {
-                    lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
-                }
-                contentChild.requestLayout();
-                usableHeightPrevious = usableHeightNow;
             }
         });
     }

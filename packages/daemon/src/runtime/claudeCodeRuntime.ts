@@ -82,12 +82,16 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 
   setClientForeground(foreground: boolean): void {
     this.clientForeground = foreground;
-    if (!foreground && this.store.get().backgroundPolicy === 'power-save') {
+    const powerSave = this.store.get().backgroundPolicy === 'power-save';
+    if (!foreground && powerSave) {
       // Reschedule idle warm processes to sleep quickly (30s) when app leaves foreground
       for (const warm of this.warmProcesses.values()) {
-        if (!warm.busy) {
-          this.scheduleIdleSleep(warm, 30_000);
-        }
+        if (!warm.busy) this.scheduleIdleSleep(warm, 30_000);
+      }
+    } else if (foreground) {
+      // Restore configured idle TTL when app returns to foreground
+      for (const warm of this.warmProcesses.values()) {
+        if (!warm.busy && warm.proc.exitCode === null) this.scheduleIdleSleep(warm);
       }
     }
   }
@@ -193,6 +197,14 @@ export class ClaudeCodeRuntime implements AgentRuntime {
         }
       }, ttl);
     }
+  }
+
+  private settleActiveTurn(warm: WarmProcess): void {
+    const resolve = warm.activeTurnResolve;
+    warm.activeTurnResolve = undefined;
+    warm.activeTurnReject = undefined;
+    warm.busy = false;
+    resolve?.();
   }
 
   async enqueueTurn(req: TurnExecutionRequest): Promise<void> {
@@ -309,6 +321,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
         warm!.activeTurnResolve = undefined;
         warm!.activeTurnReject = undefined;
         warm!.busy = false;
+        if (this.warmProcesses.get(sessionId) === warm) this.scheduleIdleSleep(warm!);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -316,7 +329,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     warm.busy = false;
     warm.lastActiveAt = Date.now();
     this.emitProcesses();
-    this.scheduleIdleSleep(warm);
+    if (this.warmProcesses.get(sessionId) === warm) this.scheduleIdleSleep(warm);
   }
 
   private spawnBidirectionalProcess(req: TurnExecutionRequest): WarmProcess {
@@ -372,6 +385,10 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
+    proc.stdin.on('error', () => {
+      // Ignore EPIPE when the child exits while a write is in flight.
+    });
+
     const now = Date.now();
     const warm: WarmProcess = {
       sessionId: req.session.id,
@@ -406,16 +423,16 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 
     proc.on('close', (code, signal) => {
       if (warm.idleTimer) clearTimeout(warm.idleTimer);
-      warm.busy = false;
       if (this.warmProcesses.get(warm.sessionId) === warm) {
         this.warmProcesses.delete(warm.sessionId);
       }
       this.emitProcesses();
 
+      const hadActiveTurn = Boolean(warm.activeTurnResolve);
       const s = this.turnLog.getSession(warm.sessionId);
       if (s) {
         const wasRunning = s.status === 'running';
-        if (wasRunning && warm.activeTurnResolve) {
+        if (wasRunning && hadActiveTurn) {
           const isAbort = signal === 'SIGINT' || signal === 'SIGTERM' || signal === 'SIGKILL';
           if (isAbort) {
             this.turnLog.appendEvent(warm.sessionId, 'turn_interrupted', {
@@ -426,7 +443,6 @@ export class ClaudeCodeRuntime implements AgentRuntime {
               pid: undefined,
               warmProcessAlive: false,
             });
-            warm.activeTurnResolve();
           } else {
             const errMsg = stderrBuf.trim() || `Claude Code 进程意外退出 (code=${code}, signal=${signal})`;
             this.turnLog.appendEvent(warm.sessionId, 'turn_error', { message: errMsg });
@@ -435,10 +451,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
               pid: undefined,
               warmProcessAlive: false,
             });
-            warm.activeTurnResolve();
           }
-          warm.activeTurnResolve = undefined;
-          warm.activeTurnReject = undefined;
         } else {
           this.turnLog.updateSession(warm.sessionId, {
             pid: undefined,
@@ -446,23 +459,31 @@ export class ClaudeCodeRuntime implements AgentRuntime {
           });
         }
       }
+      // Always settle any active turn, even if the session was deleted mid-turn.
+      if (hadActiveTurn) this.settleActiveTurn(warm);
+      else warm.busy = false;
     });
 
     proc.on('error', (err) => {
-      warm.busy = false;
-      this.turnLog.appendEvent(warm.sessionId, 'turn_error', {
-        message: `启动 claude 失败：${err.message}`,
-      });
-      this.turnLog.updateSession(warm.sessionId, {
-        status: 'error',
-        pid: undefined,
-        warmProcessAlive: false,
-      });
-      if (warm.activeTurnResolve) {
-        warm.activeTurnResolve();
-        warm.activeTurnResolve = undefined;
-        warm.activeTurnReject = undefined;
+      if (this.warmProcesses.get(warm.sessionId) === warm) {
+        this.warmProcesses.delete(warm.sessionId);
       }
+      const s = this.turnLog.getSession(warm.sessionId);
+      if (s) {
+        try {
+          this.turnLog.appendEvent(warm.sessionId, 'turn_error', {
+            message: `启动 claude 失败：${err.message}`,
+          });
+          this.turnLog.updateSession(warm.sessionId, {
+            status: 'error',
+            pid: undefined,
+            warmProcessAlive: false,
+          });
+        } catch {
+          // session may have been deleted
+        }
+      }
+      this.settleActiveTurn(warm);
       this.emitProcesses();
     });
 
@@ -497,12 +518,14 @@ export class ClaudeCodeRuntime implements AgentRuntime {
         for (const cb of this.slashListeners) cb(cliCmds);
       }
 
-      this.turnLog.appendEvent(sid, 'system_init', {
-        claudeSessionId: claudeSid,
-        permissionMode: frame.permissionMode,
-        model: frame.model,
-        cwd: frame.cwd,
-      });
+      if (this.turnLog.getSession(sid)) {
+        this.turnLog.appendEvent(sid, 'system_init', {
+          claudeSessionId: claudeSid,
+          permissionMode: frame.permissionMode,
+          model: frame.model,
+          cwd: frame.cwd,
+        });
+      }
       return;
     }
 
@@ -510,6 +533,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       const msg = frame.message as { content?: Array<Record<string, unknown>> } | undefined;
       const blocks = msg?.content ?? [];
       for (const block of blocks) {
+        if (!this.turnLog.getSession(sid)) break;
         if (block.type === 'thinking' && typeof block.thinking === 'string') {
           this.turnLog.appendEvent(sid, 'thinking', { text: block.thinking });
         } else if (block.type === 'tool_use') {
@@ -529,6 +553,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       const msg = frame.message as { content?: Array<Record<string, unknown>> } | undefined;
       const blocks = msg?.content ?? [];
       for (const block of blocks) {
+        if (!this.turnLog.getSession(sid)) break;
         if (block.type === 'tool_result') {
           const contentStr =
             typeof block.content === 'string'
@@ -546,23 +571,20 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 
     if (type === 'result') {
       const isError = Boolean(frame.is_error);
-      this.turnLog.appendEvent(sid, isError ? 'turn_error' : 'turn_done', {
-        result: typeof frame.result === 'string' ? frame.result : '',
-        durationMs: frame.duration_ms,
-        numTurns: frame.num_turns,
-        isError,
-        totalCostUsd: frame.total_cost_usd,
-      });
-      this.turnLog.updateSession(sid, {
-        status: isError ? 'error' : 'idle',
-        warmProcessAlive: warm.proc.exitCode === null,
-      });
-      if (warm.activeTurnResolve) {
-        const res = warm.activeTurnResolve;
-        warm.activeTurnResolve = undefined;
-        warm.activeTurnReject = undefined;
-        res();
+      if (this.turnLog.getSession(sid)) {
+        this.turnLog.appendEvent(sid, isError ? 'turn_error' : 'turn_done', {
+          result: typeof frame.result === 'string' ? frame.result : '',
+          durationMs: frame.duration_ms,
+          numTurns: frame.num_turns,
+          isError,
+          totalCostUsd: frame.total_cost_usd,
+        });
+        this.turnLog.updateSession(sid, {
+          status: isError ? 'error' : 'idle',
+          warmProcessAlive: warm.proc.exitCode === null,
+        });
       }
+      this.settleActiveTurn(warm);
     }
   }
 
@@ -587,14 +609,30 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     } catch {
       // ignore
     }
+    const hadActiveTurn = Boolean(warm.activeTurnResolve);
     const s = this.turnLog.getSession(sessionId);
     if (s) {
-      this.turnLog.updateSession(sessionId, {
-        status: s.status === 'running' ? 'idle' : s.status,
-        pid: undefined,
-        warmProcessAlive: false,
-      });
+      try {
+        if (s.status === 'running' && hadActiveTurn) {
+          this.turnLog.appendEvent(sessionId, 'turn_interrupted', { reason: '已停止当前后台任务' });
+          this.turnLog.updateSession(sessionId, {
+            status: 'idle',
+            pid: undefined,
+            warmProcessAlive: false,
+          });
+        } else {
+          this.turnLog.updateSession(sessionId, {
+            status: s.status === 'running' ? 'idle' : s.status,
+            pid: undefined,
+            warmProcessAlive: false,
+          });
+        }
+      } catch {
+        // session may have been deleted
+      }
     }
+    if (hadActiveTurn) this.settleActiveTurn(warm);
+    else warm.busy = false;
     this.emitProcesses();
   }
 
@@ -603,6 +641,28 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     if (!warm) return;
     if (warm.idleTimer) clearTimeout(warm.idleTimer);
     this.warmProcesses.delete(sessionId);
+
+    const hadActiveTurn = Boolean(warm.activeTurnResolve);
+    const s = this.turnLog.getSession(sessionId);
+    if (s) {
+      try {
+        if (hadActiveTurn && s.status === 'running') {
+          this.turnLog.appendEvent(sessionId, 'turn_interrupted', { reason: '已停止当前后台任务' });
+          this.turnLog.updateSession(sessionId, {
+            status: 'idle',
+            pid: undefined,
+            warmProcessAlive: false,
+          });
+        } else {
+          this.turnLog.updateSession(sessionId, { pid: undefined, warmProcessAlive: false });
+        }
+      } catch {
+        // session may have been deleted
+      }
+    }
+    if (hadActiveTurn) this.settleActiveTurn(warm);
+    else warm.busy = false;
+
     try {
       warm.proc.stdin.end();
       setTimeout(() => {
@@ -612,10 +672,6 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       }, 1500);
     } catch {
       // ignore
-    }
-    const s = this.turnLog.getSession(sessionId);
-    if (s) {
-      this.turnLog.updateSession(sessionId, { pid: undefined, warmProcessAlive: false });
     }
     this.emitProcesses();
   }

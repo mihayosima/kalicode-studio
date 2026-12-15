@@ -48,6 +48,14 @@ export class AgentRuntimeRegistry {
     return rt;
   }
 
+  getOptional(id: string): AgentRuntime | undefined {
+    return this.runtimes.get(id);
+  }
+
+  has(id: string): boolean {
+    return this.runtimes.has(id);
+  }
+
   list(): Array<{ id: string; name: string; supportedModes: ExecutionMode[] }> {
     return Array.from(this.runtimes.values()).map((r) => ({
       id: r.id,

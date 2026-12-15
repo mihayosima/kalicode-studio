@@ -21,7 +21,7 @@ function parseProcNetTcp(filePath: string): number[] {
       const colonIdx = localAddr.lastIndexOf(':');
       if (colonIdx < 0) continue;
       const port = parseInt(localAddr.slice(colonIdx + 1), 16);
-      if (Number.isFinite(port) && port >= 1024 && port <= 65000) {
+      if (Number.isFinite(port) && port >= 1024 && port <= 65535) {
         ports.push(port);
       }
     }
@@ -44,7 +44,7 @@ export class PortTargetDetector implements TargetDetector {
     for (const port of Array.from(allPorts).sort((a, b) => a - b)) {
       if (ignorePorts.has(port)) continue;
       // Filter common dev server port range (3000-9999, 1234, 8080, etc.) to avoid Android system ephemeral sockets
-      if (port > 10000) continue;
+      if (port < 1024 || port > 10000) continue;
       targets.push({
         id: `port:${port}`,
         kind: 'web-server',

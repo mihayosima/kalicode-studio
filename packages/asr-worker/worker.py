@@ -23,6 +23,7 @@ IDLE_TTL_SEC = int(os.environ.get("ASR_IDLE_TTL_SEC", "600"))
 NUM_THREADS = int(os.environ.get("ASR_NUM_THREADS", "4"))
 
 _lock = threading.Lock()
+_infer_lock = threading.Lock()
 _recognizer = None
 _last_used_at = 0.0
 _started_at = time.time()
@@ -65,14 +66,23 @@ def ensure_recognizer():
         return _recognizer
 
 
-def unload_recognizer() -> bool:
-    global _recognizer
+def mark_used() -> None:
+    global _last_used_at
     with _lock:
-        if _recognizer is None:
-            return False
-        _recognizer = None
-        gc.collect()
-        return True
+        _last_used_at = time.time()
+
+
+def unload_recognizer() -> bool:
+    global _recognizer, _last_used_at
+    # Acquire inference lock first so we never release the model mid-transcription.
+    with _infer_lock:
+        with _lock:
+            if _recognizer is None:
+                return False
+            _recognizer = None
+            _last_used_at = 0.0
+            gc.collect()
+            return True
 
 
 def idle_reaper_loop():
@@ -80,11 +90,13 @@ def idle_reaper_loop():
         time.sleep(15)
         if IDLE_TTL_SEC <= 0:
             continue
-        with _lock:
-            if _recognizer is not None and _last_used_at > 0:
-                if (time.time() - _last_used_at) >= IDLE_TTL_SEC:
-                    _recognizer = None
-                    gc.collect()
+        with _infer_lock:
+            with _lock:
+                if _recognizer is not None and _last_used_at > 0:
+                    if (time.time() - _last_used_at) >= IDLE_TTL_SEC:
+                        _recognizer = None
+                        _last_used_at = 0.0
+                        gc.collect()
 
 
 def decode_wav_to_float32(wav_bytes: bytes):
@@ -165,7 +177,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/warmup":
             try:
                 t0 = time.time()
-                ensure_recognizer()
+                with _infer_lock:
+                    ensure_recognizer()
                 self._send_json(
                     200,
                     {"ok": True, "loaded": True, "elapsedMs": round((time.time() - t0) * 1000), "rssMb": get_rss_mb()},
@@ -191,11 +204,13 @@ class Handler(BaseHTTPRequestHandler):
                 t0 = time.time()
                 sr, samples, duration = decode_wav_to_float32(wav_bytes)
                 samples = trim_silence(samples, sr)
-                rec = ensure_recognizer()
-                stream = rec.create_stream()
-                stream.accept_waveform(sr, samples)
-                rec.decode_stream(stream)
-                text = (stream.result.text or "").strip()
+                with _infer_lock:
+                    rec = ensure_recognizer()
+                    stream = rec.create_stream()
+                    stream.accept_waveform(sr, samples)
+                    rec.decode_stream(stream)
+                    text = (stream.result.text or "").strip()
+                mark_used()
                 elapsed_ms = round((time.time() - t0) * 1000)
                 self._send_json(
                     200,

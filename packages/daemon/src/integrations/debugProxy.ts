@@ -34,7 +34,7 @@ export class DebugProxyServer {
     return `<script>(function(){
 if(window.__kalicodeInjected)return;window.__kalicodeInjected=true;
 function report(title,content){
-  try{fetch("http://127.0.0.1:${this.daemonPort}/api/feedback",{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer ${this.token}"},body:JSON.stringify({source:"web-console",title:title,summary:String(content).slice(0,120),content:String(content)})}).catch(function(){});}catch(e){}
+  try{fetch("/__kalicode_feedback",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({source:"web-console",title:title,summary:String(content).slice(0,120),content:String(content)})}).catch(function(){});}catch(e){}
 }
 window.addEventListener("error",function(e){report("Window Error",(e.message||"Error")+" at "+(e.filename||"")+":"+(e.lineno||0));});
 window.addEventListener("unhandledrejection",function(e){report("Unhandled Rejection",String(e.reason&&e.reason.stack||e.reason||"Rejection"));});
@@ -46,8 +46,66 @@ console.error=function(){
 })();</script>`;
   }
 
+  private handleFeedback(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let aborted = false;
+    req.on('data', (c: Buffer) => {
+      if (aborted) return;
+      size += c.length;
+      if (size > 128 * 1024) {
+        aborted = true;
+        res.writeHead(413, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Payload too large');
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('error', () => {
+      if (!aborted) {
+        aborted = true;
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Bad request');
+      }
+    });
+    req.on('end', () => {
+      if (aborted) return;
+      const body = Buffer.concat(chunks);
+      const proxyReq = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: this.daemonPort,
+          path: '/api/feedback',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': String(body.length),
+            Authorization: `Bearer ${this.token}`,
+          },
+        },
+        (proxyRes) => {
+          res.writeHead(proxyRes.statusCode ?? 200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+          });
+          proxyRes.pipe(res);
+        }
+      );
+      proxyReq.on('error', () => {
+        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Feedback bridge error');
+      });
+      proxyReq.end(body);
+    });
+  }
+
   private async start(): Promise<void> {
     this.server = http.createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/__kalicode_feedback') {
+        this.handleFeedback(req, res);
+        return;
+      }
       if (!this.targetPort) {
         res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('KaliCode Debug Proxy: no target port selected');
@@ -73,7 +131,7 @@ console.error=function(){
             proxyRes.on('end', () => {
               let html = Buffer.concat(chunks).toString('utf-8');
               const script = this.buildInjectedScript();
-              html = html.includes('</head>') ? html.replace('</head>', script + '</head>') : script + html;
+              html = /<\/head>/i.test(html) ? html.replace(/<\/head>/i, () => script + '</head>') : script + html;
               const headers = { ...proxyRes.headers };
               delete headers['content-length'];
               delete headers['content-encoding'];
