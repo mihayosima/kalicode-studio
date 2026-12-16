@@ -1,5 +1,7 @@
 import type {
   AndroidMcpConfig,
+  AndroidMcpStatus,
+  AsrProviderId,
   AsrWorkerStatus,
   BackgroundPolicy,
   ClientPreferences,
@@ -7,6 +9,7 @@ import type {
   DetectedTarget,
   EffortLevel,
   ExecutionMode,
+  FilePreviewResult,
   FileSearchHit,
   FileTreeNode,
   GitFileStatus,
@@ -21,6 +24,7 @@ import type {
   SlashCommandInfo,
   TurnEvent,
   VoicePostProcessMode,
+  VoicePostProcessRouteConfig,
   WorkspacePolicy,
   WorkspaceRecord,
   WsClientMessage,
@@ -45,11 +49,31 @@ export class KaliCodeClient {
     return this.host.baseUrl.replace(/\/+$/, '');
   }
 
+  resolveUploadUrl(url?: string): string {
+    if (!url) return '';
+    if (url.startsWith('data:') || url.startsWith('http://') || url.startsWith('https://')) return url;
+    const base = this.apiBase();
+    const sep = url.includes('?') ? '&' : '?';
+    const tok = this.host.token ? `${sep}token=${encodeURIComponent(this.host.token)}` : '';
+    return `${base}${url}${tok}`;
+  }
+
   private headers(hasBody: boolean): Record<string, string> {
     const h: Record<string, string> = {};
     if (hasBody) h['Content-Type'] = 'application/json';
     if (this.host.token) h['Authorization'] = `Bearer ${this.host.token}`;
     return h;
+  }
+
+  async checkHealth(): Promise<boolean> {
+    try {
+      const resp = await fetch(`${this.apiBase()}/api/health`, {
+        signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(1500) : undefined,
+      });
+      return resp.ok;
+    } catch {
+      return false;
+    }
   }
 
   async bootstrapLocalTokenIfNeeded(): Promise<string | null> {
@@ -94,12 +118,22 @@ export class KaliCodeClient {
   updateHostSettings(patch: {
     hostName?: string;
     backgroundPolicy?: BackgroundPolicy;
+    defaultPermissionMode?: ExecutionMode;
     idleSessionTtlMs?: number;
     maxWarmGlobal?: number;
     asrIdleTtlSec?: number;
     androidMcp?: Partial<AndroidMcpConfig>;
+    voicePostProcess?: Partial<VoicePostProcessRouteConfig>;
   }): Promise<{ ok: boolean }> {
     return this.request('/api/host/settings', { method: 'PUT', body: JSON.stringify(patch) });
+  }
+
+  getAndroidMcpStatus(): Promise<AndroidMcpStatus> {
+    return this.request('/api/android-mcp/status');
+  }
+
+  bootstrapAndroidMcp(): Promise<{ ok: boolean; result?: Record<string, unknown>; error?: string }> {
+    return this.request('/api/android-mcp/bootstrap', { method: 'POST', body: '{}' });
   }
 
   // --- Process Control Center ---
@@ -138,16 +172,19 @@ export class KaliCodeClient {
     return this.request('/api/voice/warmup', { method: 'POST', body: '{}' });
   }
 
-  unloadVoice(): Promise<{ unloaded: boolean; status: AsrWorkerStatus }> {
-    return this.request('/api/voice/unload', { method: 'POST', body: '{}' });
+  unloadVoice(stopWorker = false): Promise<{ unloaded: boolean; status: AsrWorkerStatus }> {
+    return this.request('/api/voice/unload', { method: 'POST', body: JSON.stringify({ stopWorker }) });
   }
 
   transcribeVoice(params: {
     audioBase64: string;
+    asrProvider?: AsrProviderId;
     workspaceId?: string;
     clientPrefs?: Partial<ClientPreferences>;
     postProcessMode?: VoicePostProcessMode;
+    skipLlm?: boolean;
   }): Promise<{
+    provider?: AsrProviderId;
     rawText: string;
     calibratedText: string;
     appliedGlossary: Array<{ from: string; to: string }>;
@@ -167,6 +204,83 @@ export class KaliCodeClient {
     useLlm?: boolean;
   }): Promise<{ calibratedText: string; appliedGlossary: Array<{ from: string; to: string }>; llmUsed: boolean }> {
     return this.request('/api/input/calibrate', { method: 'POST', body: JSON.stringify(params) });
+  }
+
+  async calibrateInputStream(
+    params: {
+      rawText: string;
+      workspaceId?: string;
+      clientPrefs?: Partial<ClientPreferences>;
+      postProcessMode?: VoicePostProcessMode;
+      useLlm?: boolean;
+    },
+    onDelta: (delta: string, accumulated: string) => void,
+    signal?: AbortSignal
+  ): Promise<{ calibratedText: string; appliedGlossary: Array<{ from: string; to: string }>; llmUsed: boolean }> {
+    const resp = await fetch(`${this.apiBase()}/api/input/calibrate-stream`, {
+      method: 'POST',
+      headers: this.headers(true),
+      body: JSON.stringify(params),
+      signal,
+    });
+    if (!resp.ok || !resp.body) {
+      return { calibratedText: params.rawText.trim(), appliedGlossary: [], llmUsed: false };
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let finalResult: {
+      calibratedText: string;
+      appliedGlossary: Array<{ from: string; to: string }>;
+      llmUsed: boolean;
+    } | null = null;
+    let lastAccumulated = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nlIdx = buf.indexOf('\n');
+      while (nlIdx !== -1) {
+        const line = buf.slice(0, nlIdx).trim();
+        buf = buf.slice(nlIdx + 1);
+        nlIdx = buf.indexOf('\n');
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload) continue;
+        try {
+          const msg = JSON.parse(payload) as {
+            delta?: string;
+            text?: string;
+            done?: boolean;
+            calibratedText?: string;
+            appliedGlossary?: Array<{ from: string; to: string }>;
+            llmUsed?: boolean;
+          };
+          if (msg.done) {
+            finalResult = {
+              calibratedText: msg.calibratedText ?? (lastAccumulated || params.rawText.trim()),
+              appliedGlossary: msg.appliedGlossary ?? [],
+              llmUsed: Boolean(msg.llmUsed),
+            };
+          } else if (typeof msg.delta === 'string') {
+            lastAccumulated = typeof msg.text === 'string' ? msg.text : lastAccumulated + msg.delta;
+            onDelta(msg.delta, lastAccumulated);
+          }
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      }
+    }
+
+    return (
+      finalResult ?? {
+        calibratedText: lastAccumulated.trim() || params.rawText.trim(),
+        appliedGlossary: [],
+        llmUsed: Boolean(lastAccumulated.trim()),
+      }
+    );
   }
 
   // --- Models ---
@@ -189,6 +303,10 @@ export class KaliCodeClient {
   // --- Workspaces & Policy ---
   listWorkspaces(): Promise<{ workspaces: WorkspaceRecord[]; policy: WorkspacePolicy }> {
     return this.request('/api/workspaces');
+  }
+
+  openQuickChat(): Promise<{ workspace: WorkspaceRecord }> {
+    return this.request('/api/workspaces/quick-chat', { method: 'POST', body: '{}' });
   }
 
   validateWorkspacePath(
@@ -249,6 +367,7 @@ export class KaliCodeClient {
 
   createSession(params: {
     workspaceId: string;
+    kind?: 'chat' | 'code';
     modelProfileId?: string;
     effortLevel?: EffortLevel;
     permissionMode?: ExecutionMode;
@@ -259,6 +378,54 @@ export class KaliCodeClient {
 
   deleteSession(id: string): Promise<{ ok: boolean }> {
     return this.request(`/api/sessions/${id}`, { method: 'DELETE' });
+  }
+
+  updateSession(
+    id: string,
+    patch: {
+      title?: string;
+      pinned?: boolean;
+      modelProfileId?: string;
+      effortLevel?: EffortLevel;
+      permissionMode?: ExecutionMode;
+    }
+  ): Promise<{ session: SessionRecord }> {
+    return this.request(`/api/sessions/${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
+  }
+
+  batchSessions(params: {
+    action: 'delete' | 'pin' | 'unpin' | 'export';
+    sessionIds: string[];
+    includeTools?: boolean;
+  }): Promise<{
+    ok: boolean;
+    action: string;
+    count: number;
+    sessions?: SessionRecord[];
+    filename?: string;
+    markdown?: string;
+  }> {
+    return this.request('/api/sessions/batch', { method: 'POST', body: JSON.stringify(params) });
+  }
+
+  exportSession(
+    id: string,
+    includeTools = false
+  ): Promise<{ ok: boolean; title: string; filename: string; markdown: string }> {
+    return this.request(`/api/sessions/${id}/export?includeTools=${includeTools ? '1' : '0'}`);
+  }
+
+  shareSession(
+    id: string,
+    params: {
+      mode?: 'system-text' | 'system-file' | 'save-sdcard';
+      includeTools?: boolean;
+      markdownOverride?: string;
+      filenameOverride?: string;
+      titleOverride?: string;
+    }
+  ): Promise<{ ok: boolean; mode: string; path?: string; filename?: string; error?: string }> {
+    return this.request(`/api/sessions/${id}/share`, { method: 'POST', body: JSON.stringify(params) });
   }
 
   getSessionEvents(id: string, lastSeq = 0): Promise<{ session: SessionRecord; events: TurnEvent[] }> {
@@ -291,6 +458,17 @@ export class KaliCodeClient {
     return this.request(`/api/sessions/${sessionId}/abort`, { method: 'POST', body: '{}' });
   }
 
+  respondPermission(
+    sessionId: string,
+    requestId: string,
+    body: { behavior: 'allow' | 'deny'; alwaysAllowTool?: boolean; message?: string }
+  ): Promise<{ ok: boolean }> {
+    return this.request(`/api/sessions/${sessionId}/permissions/${encodeURIComponent(requestId)}`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
   evaluateModality(modelProfileId: string, attachment: MediaAttachment): Promise<ModalityRouteDecision> {
     return this.request('/api/modality/route', {
       method: 'POST',
@@ -305,6 +483,12 @@ export class KaliCodeClient {
 
   readFile(workspaceId: string, filePath: string): Promise<{ path: string; content: string; size: number; isBinary: boolean }> {
     return this.request(`/api/workspaces/${workspaceId}/file?path=${encodeURIComponent(filePath)}`);
+  }
+
+  previewFile(filePath: string, workspaceId?: string): Promise<FilePreviewResult> {
+    const qs = new URLSearchParams({ path: filePath });
+    if (workspaceId) qs.set('workspaceId', workspaceId);
+    return this.request(`/api/fs/preview?${qs.toString()}`);
   }
 
   writeFile(workspaceId: string, filePath: string, content: string): Promise<{ path: string; size: number }> {

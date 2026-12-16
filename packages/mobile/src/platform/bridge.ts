@@ -4,11 +4,13 @@ import type { ClientPreferences, HostProfile } from '@kalicode/shared';
 
 interface KaliBridgeNativePlugin {
   ensureDaemonRunning(): Promise<{ started: boolean; message?: string }>;
+  ensureAndroidBridge(): Promise<{ ok: boolean; rootAvailable: boolean }>;
   startKeepAlive(opts?: { title?: string; text?: string }): Promise<{ active: boolean }>;
   stopKeepAlive(): Promise<{ active: boolean }>;
   vibrate(opts?: { style?: 'light' | 'medium' | 'heavy' }): Promise<void>;
   setSystemBars(opts: { dark: boolean; fullscreen?: boolean }): Promise<void>;
   minimizeApp(): Promise<void>;
+  consumePendingOpenSession(): Promise<{ sessionId?: string; workspaceId?: string; timestamp?: number }>;
   startRecording(opts?: { streaming?: boolean }): Promise<{ recording: boolean }>;
   cancelRecording(): Promise<{ cancelled: boolean }>;
   stopRecording(): Promise<{ audioBase64: string; durationMs: number }>;
@@ -23,6 +25,10 @@ interface KaliBridgeNativePlugin {
   addListener(
     eventName: 'androidBack',
     cb: (data: { timestamp: number }) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'openSession',
+    cb: (data: { sessionId: string; workspaceId?: string; timestamp?: number }) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -42,7 +48,10 @@ export interface PlatformBridge {
   setSystemBars(dark: boolean, fullscreen: boolean): void;
   minimizeApp(): void;
   onAndroidBack(cb: () => void): () => void;
+  onOpenSession(cb: (target: { sessionId: string; workspaceId?: string }) => void): () => void;
+  consumePendingOpenSession(): Promise<{ sessionId: string; workspaceId?: string } | null>;
   ensureLocalDaemonRunning(): Promise<boolean>;
+  ensureAndroidBridgeRunning(): Promise<{ ok: boolean; rootAvailable: boolean }>;
   startKeepAlive(): Promise<void>;
   stopKeepAlive(): Promise<void>;
   startVoiceRecording(opts?: StartVoiceOptions): Promise<void>;
@@ -63,7 +72,8 @@ export interface PlatformBridge {
 const KEYS = {
   hosts: 'kalicode.hosts.v1',
   activeHost: 'kalicode.activeHost.v1',
-  prefs: 'kalicode.clientPrefs.v3',
+  prefs: 'kalicode.clientPrefs.v4',
+  legacyPrefsV3: 'kalicode.clientPrefs.v3',
   legacyPrefsV2: 'kalicode.clientPrefs.v2',
   lastWs: 'kalicode.lastWorkspace.v1',
   seqPrefix: 'kalicode.seq.',
@@ -77,7 +87,8 @@ const DEFAULT_PREFS: ClientPreferences = {
     { from: '发斯特API', to: 'FastAPI' },
   ],
   calibrationMode: 'faithful',
-  voicePostProcessMode: 'clean-fluent',
+  asrProvider: 'deepseek-cloud',
+  voicePostProcessMode: 'raw',
   voiceAutoSend: false,
   hapticsEnabled: true,
   fullscreenImmersive: true,
@@ -256,6 +267,37 @@ class UnifiedPlatformBridge implements PlatformBridge {
     };
   }
 
+  onOpenSession(cb: (target: { sessionId: string; workspaceId?: string }) => void): () => void {
+    if (this.kind !== 'capacitor') return () => {};
+    let handle: PluginListenerHandle | null = null;
+    let disposed = false;
+    void KaliBridgeNative.addListener('openSession', (data) => {
+      if (!disposed && data?.sessionId) {
+        cb({ sessionId: data.sessionId, workspaceId: data.workspaceId });
+      }
+    }).then((h) => {
+      if (disposed) void h.remove();
+      else handle = h;
+    });
+    return () => {
+      disposed = true;
+      if (handle) void handle.remove();
+    };
+  }
+
+  async consumePendingOpenSession(): Promise<{ sessionId: string; workspaceId?: string } | null> {
+    if (this.kind !== 'capacitor') return null;
+    try {
+      const res = await KaliBridgeNative.consumePendingOpenSession();
+      if (res?.sessionId) {
+        return { sessionId: res.sessionId, workspaceId: res.workspaceId };
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
   async ensureLocalDaemonRunning(): Promise<boolean> {
     if (this.kind !== 'capacitor') return false;
     try {
@@ -263,6 +305,15 @@ class UnifiedPlatformBridge implements PlatformBridge {
       return Boolean(res?.started);
     } catch {
       return false;
+    }
+  }
+
+  async ensureAndroidBridgeRunning(): Promise<{ ok: boolean; rootAvailable: boolean }> {
+    if (this.kind !== 'capacitor') return { ok: false, rootAvailable: false };
+    try {
+      return await KaliBridgeNative.ensureAndroidBridge();
+    } catch {
+      return { ok: false, rootAvailable: false };
     }
   }
 
@@ -381,15 +432,21 @@ class UnifiedPlatformBridge implements PlatformBridge {
       if (raw) {
         return { ...DEFAULT_PREFS, ...(JSON.parse(raw) as Partial<ClientPreferences>) };
       }
-      // Migrate glossary & haptics from v2 while upgrading theme/fullscreen defaults to v3 Obsidian Studio
-      const legacy = localStorage.getItem(KEYS.legacyPrefsV2);
+      // Migrate user settings from v3/v2 while switching voice defaults to end-to-end DeepSeek Cloud ASR
+      const legacy = localStorage.getItem(KEYS.legacyPrefsV3) ?? localStorage.getItem(KEYS.legacyPrefsV2);
       if (legacy) {
         const parsed = JSON.parse(legacy) as Partial<ClientPreferences>;
         const migrated: ClientPreferences = {
           ...DEFAULT_PREFS,
           glossary: parsed.glossary ?? DEFAULT_PREFS.glossary,
           hapticsEnabled: parsed.hapticsEnabled ?? true,
-          voicePostProcessMode: parsed.voicePostProcessMode ?? 'clean-fluent',
+          fullscreenImmersive: parsed.fullscreenImmersive ?? true,
+          theme: parsed.theme ?? 'dark',
+          defaultLanding: parsed.defaultLanding ?? 'hub',
+          voiceAutoSend: parsed.voiceAutoSend ?? false,
+          customTemplates: parsed.customTemplates ?? DEFAULT_PREFS.customTemplates,
+          asrProvider: 'deepseek-cloud',
+          voicePostProcessMode: 'raw',
         };
         this.savePreferences(migrated);
         return migrated;

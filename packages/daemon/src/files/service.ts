@@ -1,9 +1,10 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import chokidar, { type FSWatcher } from 'chokidar';
-import type { FileSearchHit, FileTreeNode, GitFileStatus } from '@kalicode/shared';
+import type { FilePreviewResult, FileSearchHit, FileTreeNode, GitFileStatus } from '@kalicode/shared';
 import type { WorkspaceManager } from '../workspace/manager.js';
 
 const execFileAsync = promisify(execFile);
@@ -171,6 +172,127 @@ export class FileAndGitService {
       size: stat.size,
       isBinary,
     };
+  }
+
+  previewPath(rawInput: string, workspaceId?: string): FilePreviewResult {
+    const cleaned = this.normalizePreviewPath(rawInput);
+    if (!cleaned) throw new Error('文件路径不能为空');
+
+    const ws = workspaceId ? this.wsManager.getWorkspace(workspaceId) : undefined;
+    let resolved: string;
+    if (cleaned.startsWith('~/')) {
+      resolved = path.resolve(os.homedir(), cleaned.slice(2));
+    } else if (path.isAbsolute(cleaned)) {
+      resolved = path.resolve(cleaned);
+    } else if (ws) {
+      resolved = path.resolve(ws.path, cleaned);
+    } else {
+      resolved = path.resolve(os.homedir(), cleaned);
+    }
+
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`文件不存在：${cleaned}`);
+    }
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) {
+      throw new Error(`目标不是文件：${cleaned}`);
+    }
+
+    const ext = path.extname(resolved).toLowerCase();
+    const imageMimeMap: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.bmp': 'image/bmp',
+    };
+
+    let workspaceRelativePath: string | undefined;
+    if (ws) {
+      const wsRoot = path.resolve(ws.path);
+      const rel = path.relative(wsRoot, resolved);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        workspaceRelativePath = rel.replace(/\\/g, '/');
+      }
+    }
+
+    const displayPath = workspaceRelativePath ?? resolved;
+    const name = path.basename(resolved);
+
+    if (imageMimeMap[ext]) {
+      if (stat.size > 4 * 1024 * 1024) {
+        throw new Error(`图片过大 (${(stat.size / 1024 / 1024).toFixed(1)}MB)，超过在线预览上限 4MB`);
+      }
+      const buf = fs.readFileSync(resolved);
+      return {
+        ok: true,
+        path: resolved,
+        displayPath,
+        name,
+        workspaceRelativePath,
+        kind: 'image',
+        mimeType: imageMimeMap[ext],
+        size: stat.size,
+        content: buf.toString('base64'),
+      };
+    }
+
+    const maxBytes = 512 * 1024;
+    const readLen = Math.min(stat.size, maxBytes);
+    const buf = Buffer.alloc(readLen);
+    if (readLen > 0) {
+      const fd = fs.openSync(resolved, 'r');
+      try {
+        fs.readSync(fd, buf, 0, readLen, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    const isBinary = buf.subarray(0, 512).includes(0);
+    if (isBinary) {
+      return {
+        ok: true,
+        path: resolved,
+        displayPath,
+        name,
+        workspaceRelativePath,
+        kind: 'binary',
+        mimeType: 'application/octet-stream',
+        size: stat.size,
+        content: '',
+      };
+    }
+
+    const isMd = ext === '.md' || ext === '.mdx' || ext === '.markdown';
+    return {
+      ok: true,
+      path: resolved,
+      displayPath,
+      name,
+      workspaceRelativePath,
+      kind: isMd ? 'markdown' : 'text',
+      mimeType: isMd ? 'text/markdown' : 'text/plain',
+      size: stat.size,
+      content: buf.toString('utf-8'),
+      truncated: stat.size > maxBytes,
+    };
+  }
+
+  private normalizePreviewPath(raw: string): string {
+    let p = (raw || '').trim();
+    if (!p) return '';
+    if (p.startsWith('file://')) {
+      p = p.replace(/^file:\/\/\/?/, '/');
+      try {
+        p = decodeURIComponent(p);
+      } catch {
+        // ignore invalid percent-encoding
+      }
+    }
+    // Strip trailing #L10 or :10 or :10:5 line suffixes if caller passed them
+    p = p.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '');
+    return p.trim();
   }
 
   writeFile(workspaceId: string, relPath: string, content: string): { path: string; size: number } {

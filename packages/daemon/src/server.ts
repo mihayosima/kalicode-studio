@@ -8,7 +8,10 @@ import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
+  AndroidMcpBridgeHealth,
   AndroidMcpConfig,
+  AndroidMcpStatus,
+  AsrProviderId,
   BackgroundPolicy,
   ClientPreferences,
   EffortLevel,
@@ -19,6 +22,7 @@ import type {
   RuntimeProcessInfo,
   SlashCommandInfo,
   VoicePostProcessMode,
+  VoicePostProcessRouteConfig,
   WorkspacePolicy,
   WsClientMessage,
   WsServerMessage,
@@ -30,6 +34,7 @@ import { AgentRuntimeRegistry } from './runtime/types.js';
 import { ClaudeCodeRuntime } from './runtime/claudeCodeRuntime.js';
 import { ModalityNegotiator } from './modality/negotiator.js';
 import { AsrWorkerManager } from './voice/asrWorkerManager.js';
+import { DeepSeekCloudAsr } from './voice/deepSeekCloudAsr.js';
 import { FileAndGitService } from './files/service.js';
 import { TargetDetectorRegistry } from './integrations/targetDetector.js';
 import { FeedbackBus } from './integrations/feedbackBus.js';
@@ -111,8 +116,24 @@ async function main() {
   runtimes.register(claudeRuntime);
 
   const asrManager = new AsrWorkerManager(store);
+  const deepSeekAsr = new DeepSeekCloudAsr(store);
   const modality = new ModalityNegotiator(store);
   const fileService = new FileAndGitService(wsManager);
+  const recentFilesCache = new Map<string, { files: string[]; expiresAt: number }>();
+  const getCachedRecentFiles = async (workspaceId?: string): Promise<string[]> => {
+    if (!workspaceId) return [];
+    const now = Date.now();
+    const hit = recentFilesCache.get(workspaceId);
+    if (hit && hit.expiresAt > now) return hit.files;
+    try {
+      const tree = await fileService.getFileTree(workspaceId, 2);
+      const files = tree.map((n) => n.path);
+      recentFilesCache.set(workspaceId, { files, expiresAt: now + 30_000 });
+      return files;
+    } catch {
+      return [];
+    }
+  };
   const targetRegistry = new TargetDetectorRegistry();
   const feedbackBus = new FeedbackBus();
   const debugProxy = new DebugProxyServer(cfg.debugProxyPort, cfg.port, cfg.token);
@@ -195,11 +216,14 @@ async function main() {
       arch: process.arch,
       nodeVersion: process.version,
       backgroundPolicy: cur.backgroundPolicy,
+      defaultPermissionMode: cur.defaultPermissionMode,
       idleSessionTtlMs: cur.idleSessionTtlMs,
       maxWarmGlobal: cur.maxWarmGlobal,
       androidMcp: cur.androidMcp,
+      voicePostProcess: store.getRedactedVoicePostProcess(),
+      asrIdleTtlSec: cur.asrIdleTtlSec,
       runtimes: runtimes.list(),
-      asrProviders: modality.listASRProviders(asrManager.isInstalled()),
+      asrProviders: modality.listASRProviders(asrManager.isInstalled(), deepSeekAsr.isConfigured()),
       debugProxyPort: cur.debugProxyPort,
     };
   });
@@ -208,27 +232,125 @@ async function main() {
     const body = req.body as {
       hostName?: string;
       backgroundPolicy?: BackgroundPolicy;
+      defaultPermissionMode?: ExecutionMode;
       idleSessionTtlMs?: number;
       maxWarmGlobal?: number;
       asrIdleTtlSec?: number;
       androidMcp?: Partial<AndroidMcpConfig>;
+      voicePostProcess?: Partial<VoicePostProcessRouteConfig>;
     };
+    const validModes: ExecutionMode[] = ['plan', 'acceptEdits', 'bypassPermissions', 'auto', 'manual', 'dontAsk'];
+    const safeDefaultMode =
+      body.defaultPermissionMode && validModes.includes(body.defaultPermissionMode)
+        ? body.defaultPermissionMode
+        : undefined;
     const updated = store.update({
       ...(body.hostName !== undefined ? { hostName: body.hostName } : {}),
       ...(body.backgroundPolicy !== undefined ? { backgroundPolicy: body.backgroundPolicy } : {}),
+      ...(safeDefaultMode !== undefined ? { defaultPermissionMode: safeDefaultMode } : {}),
       ...(body.idleSessionTtlMs !== undefined ? { idleSessionTtlMs: Math.max(15000, Number(body.idleSessionTtlMs)) } : {}),
       ...(body.maxWarmGlobal !== undefined ? { maxWarmGlobal: Math.max(1, Math.min(4, Number(body.maxWarmGlobal))) } : {}),
       ...(body.asrIdleTtlSec !== undefined ? { asrIdleTtlSec: Math.max(60, Number(body.asrIdleTtlSec)) } : {}),
       ...(body.androidMcp !== undefined ? { androidMcp: { ...store.get().androidMcp, ...body.androidMcp } } : {}),
+      ...(body.voicePostProcess !== undefined ? { voicePostProcess: { ...store.get().voicePostProcess, ...body.voicePostProcess } } : {}),
     });
+    if (body.androidMcp !== undefined) {
+      for (const rt of runtimes.allRuntimes()) {
+        rt.sleepAllIdle();
+      }
+    }
     return {
       ok: true,
       backgroundPolicy: updated.backgroundPolicy,
+      defaultPermissionMode: updated.defaultPermissionMode,
       idleSessionTtlMs: updated.idleSessionTtlMs,
       maxWarmGlobal: updated.maxWarmGlobal,
       asrIdleTtlSec: updated.asrIdleTtlSec,
       androidMcp: updated.androidMcp,
+      voicePostProcess: store.getRedactedVoicePostProcess(),
     };
+  });
+
+  app.post('/api/workspaces/quick-chat', async () => {
+    const workspace = wsManager.ensureQuickChatWorkspace();
+    return { workspace };
+  });
+
+  app.get('/api/uploads/:filename', async (req, reply) => {
+    const { filename } = req.params as { filename: string };
+    const safe = path.basename(filename || '');
+    if (!safe || safe !== filename || safe.includes('..')) {
+      return reply.code(400).send({ error: 'Invalid filename' });
+    }
+    const uploadDir = path.join(store.dataDir, 'uploads');
+    const full = path.join(uploadDir, safe);
+    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      return reply.code(404).send({ error: 'File not found' });
+    }
+    const ext = path.extname(safe).toLowerCase();
+    const mime =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.jpg' || ext === '.jpeg'
+        ? 'image/jpeg'
+        : ext === '.webp'
+        ? 'image/webp'
+        : ext === '.gif'
+        ? 'image/gif'
+        : 'application/octet-stream';
+    reply.header('Content-Type', mime);
+    reply.header('Cache-Control', 'private, max-age=86400');
+    return reply.send(fs.readFileSync(full));
+  });
+
+  // --- Android MCP Unified Bridge Status & Bootstrap ---
+  const probeAndroidBridge = async (): Promise<AndroidMcpBridgeHealth> => {
+    try {
+      const resp = await fetch('http://127.0.0.1:8790/health', { signal: AbortSignal.timeout(2000) });
+      const data = (await resp.json()) as AndroidMcpBridgeHealth;
+      return { ...data, ok: resp.ok && Boolean(data.ok) };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  app.get('/api/android-mcp/status', async (): Promise<AndroidMcpStatus> => {
+    const cur = store.get();
+    const thisDir = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path.resolve(thisDir, '../../android-mcp/dist/server.js'),
+      '/opt/kalicode/android-mcp/dist/server.js',
+    ];
+    const mcpServerPath = candidates.find((p) => fs.existsSync(p));
+    const bridge = await probeAndroidBridge();
+    return {
+      config: cur.androidMcp,
+      mcpServerReady: Boolean(mcpServerPath),
+      mcpServerPath,
+      bridge,
+    };
+  });
+
+  app.post('/api/android-mcp/bootstrap', async () => {
+    const token = store.get().token;
+    try {
+      const resp = await fetch('http://127.0.0.1:8790/bootstrap', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: '{}',
+        signal: AbortSignal.timeout(12_000),
+      });
+      const json = (await resp.json()) as Record<string, unknown>;
+      return { ok: resp.ok, result: json };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   });
 
   // --- Process & Lifecycle Control Center ---
@@ -328,8 +450,15 @@ async function main() {
     return { ok, status: await asrManager.getStatus() };
   });
 
-  app.post('/api/voice/unload', async () => {
-    const unloaded = await asrManager.unloadModel();
+  app.post('/api/voice/unload', async (req) => {
+    const body = (req.body ?? {}) as { stopWorker?: boolean };
+    let unloaded = false;
+    if (body.stopWorker) {
+      await asrManager.stopWorker();
+      unloaded = true;
+    } else {
+      unloaded = await asrManager.unloadModel();
+    }
     const processes = await collectAllProcesses();
     broadcast({ type: 'processes_updated', processes });
     return { unloaded, status: await asrManager.getStatus() };
@@ -339,47 +468,65 @@ async function main() {
     try {
       const body = req.body as {
         audioBase64: string;
+        asrProvider?: AsrProviderId;
         workspaceId?: string;
         clientPrefs?: Partial<ClientPreferences>;
         postProcessMode?: VoicePostProcessMode;
+        skipLlm?: boolean;
       };
       if (!body.audioBase64) {
         return reply.code(400).send({ error: '缺少音频数据 audioBase64' });
       }
-      const asr = await asrManager.transcribeWavBase64(body.audioBase64);
-      const ws = body.workspaceId ? wsManager.getWorkspace(body.workspaceId) : undefined;
-      let recentFiles: string[] = [];
-      if (ws) {
-        try {
-          const tree = await fileService.getFileTree(ws.id, 2);
-          recentFiles = tree.map((n) => n.path);
-        } catch {
-          // ignore
-        }
+      const provider: AsrProviderId =
+        body.asrProvider ?? body.clientPrefs?.asrProvider ?? 'deepseek-cloud';
+
+      // Strict manual fallback: never silently boot local SenseVoice when cloud ASR is selected
+      let asrText = '';
+      let durationSec = 0;
+      let asrElapsedMs = 0;
+      let rssMb = 0;
+
+      if (provider === 'local-sensevoice') {
+        const localRes = await asrManager.transcribeWavBase64(body.audioBase64);
+        asrText = localRes.text;
+        durationSec = localRes.durationSec;
+        asrElapsedMs = localRes.elapsedMs;
+        rssMb = localRes.rssMb;
+      } else {
+        const cloudRes = await deepSeekAsr.transcribeWavBase64(body.audioBase64);
+        asrText = cloudRes.text;
+        durationSec = cloudRes.durationSec;
+        asrElapsedMs = cloudRes.elapsedMs;
       }
+
+      const ws = body.workspaceId ? wsManager.getWorkspace(body.workspaceId) : undefined;
       const mode: VoicePostProcessMode =
-        body.postProcessMode ?? body.clientPrefs?.voicePostProcessMode ?? 'clean-fluent';
+        body.postProcessMode ?? body.clientPrefs?.voicePostProcessMode ?? 'raw';
+      const recentFiles = ws && !body.skipLlm && mode !== 'raw' ? await getCachedRecentFiles(ws.id) : [];
 
       const cal = await modality.calibratePrompt({
-        rawText: asr.text,
+        rawText: asrText,
         workspaceName: ws?.name,
         recentFiles,
         clientPrefs: body.clientPrefs,
         postProcessMode: mode,
-        useLlm: mode !== 'raw',
+        useLlm: !body.skipLlm && mode !== 'raw',
       });
 
-      const processes = await collectAllProcesses();
-      broadcast({ type: 'processes_updated', processes });
+      if (provider === 'local-sensevoice') {
+        const processes = await collectAllProcesses();
+        broadcast({ type: 'processes_updated', processes });
+      }
 
       return {
-        rawText: asr.text,
+        provider,
+        rawText: asrText,
         calibratedText: cal.calibratedText,
         appliedGlossary: cal.appliedGlossary,
         llmUsed: cal.llmUsed,
-        durationSec: asr.durationSec,
-        asrElapsedMs: asr.elapsedMs,
-        rssMb: asr.rssMb,
+        durationSec,
+        asrElapsedMs,
+        rssMb,
       };
     } catch (err) {
       return reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
@@ -543,6 +690,7 @@ async function main() {
   app.post('/api/sessions', async (req, reply) => {
     const body = req.body as {
       workspaceId: string;
+      kind?: 'chat' | 'code';
       runtimeId?: string;
       modelProfileId?: string;
       effortLevel?: EffortLevel;
@@ -554,16 +702,23 @@ async function main() {
     const runtimeId = body.runtimeId ?? ws.defaultRuntime;
     const runtime = runtimes.getOptional(runtimeId);
     if (!runtime) return reply.code(400).send({ error: `未注册的运行时：${runtimeId}` });
-    const permissionMode = body.permissionMode ?? ws.defaultPermissionMode;
+    const permissionMode = body.permissionMode ?? ws.defaultPermissionMode ?? store.get().defaultPermissionMode ?? 'bypassPermissions';
     if (!runtime.supportedModes().includes(permissionMode)) {
       return reply.code(400).send({ error: `不支持的权限模式：${permissionMode}` });
     }
     wsManager.updateWorkspaceMeta(ws.id, { lastOpenedAt: Date.now() });
     fileService.ensureWatching(ws.id);
 
+    const sessionKind: 'chat' | 'code' =
+      body.kind === 'chat' || body.kind === 'code'
+        ? body.kind
+        : ws.kind === 'quick-chat'
+          ? 'chat'
+          : 'code';
     const mp = store.getModelProfile(body.modelProfileId ?? ws.defaultModelProfileId);
     const session = turnLog.createSession({
       workspaceId: ws.id,
+      kind: sessionKind,
       runtimeId,
       modelProfileId: mp.id,
       effortLevel: body.effortLevel ?? ws.defaultEffort ?? mp.defaultEffort ?? 'high',
@@ -581,6 +736,202 @@ async function main() {
       turnLog.deleteSession(id);
     }
     return { ok: true };
+  });
+
+  const formatSessionMarkdown = (sessionId: string, includeTools = false): { title: string; filename: string; markdown: string } | null => {
+    const s = turnLog.getSession(sessionId);
+    if (!s) return null;
+    const ws = wsManager.getWorkspace(s.workspaceId);
+    const events = turnLog.replaySince(sessionId, 0);
+    const resolvedKind = s.kind ?? (ws?.kind === 'quick-chat' ? 'chat' : 'code');
+    const kindLabel = resolvedKind === 'chat' ? 'Chat' : `Code · ${ws?.name ?? s.workspaceId}`;
+    const lines: string[] = [
+      `# ${s.title || '新对话'}`,
+      '',
+      `- 类型：${kindLabel}`,
+      ...(ws?.path ? [`- 目录：${ws.path}`] : []),
+      `- 模型：${s.modelProfileId}${s.effortLevel ? ` (${s.effortLevel})` : ''}`,
+      `- 更新时间：${new Date(s.updatedAt).toLocaleString('zh-CN')}`,
+      '',
+      '---',
+      '',
+    ];
+    let turnNum = 0;
+    for (const ev of events) {
+      if (ev.type === 'turn_start') {
+        turnNum++;
+        const prompt = String(ev.data.prompt ?? '').trim();
+        const atts = Array.isArray(ev.data.attachments) ? (ev.data.attachments as MediaAttachment[]) : [];
+        lines.push(`## 第 ${turnNum} 轮`);
+        lines.push('');
+        lines.push('**用户**：');
+        if (atts.length > 0) {
+          lines.push(atts.map((a) => `> 附件：${a.name} (${a.kind})`).join('\n'));
+          lines.push('');
+        }
+        if (prompt) lines.push(prompt);
+        lines.push('');
+      } else if (ev.type === 'tool_use' && includeTools) {
+        lines.push(`> 🔧 调用工具：\`${String(ev.data.name ?? 'Tool')}\``);
+      } else if (ev.type === 'assistant_text' && typeof ev.data.text === 'string' && ev.data.text.trim()) {
+        lines.push('**助手**：');
+        lines.push('');
+        lines.push(ev.data.text.trim());
+        lines.push('');
+      } else if (ev.type === 'turn_error' && ev.data.message) {
+        lines.push(`> ⚠️ 错误：${String(ev.data.message)}`);
+        lines.push('');
+      }
+    }
+    const safeTitle = (s.title || 'session').replace(/[^a-zA-Z0-9\u4e00-\u9fa5._-]+/g, '_').slice(0, 40) || 'session';
+    return {
+      title: s.title || '新对话',
+      filename: `${safeTitle}_${s.id.slice(-6)}.md`,
+      markdown: lines.join('\n').trim() + '\n',
+    };
+  };
+
+  app.patch('/api/sessions/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as {
+      title?: string;
+      pinned?: boolean;
+      modelProfileId?: string;
+      effortLevel?: EffortLevel;
+      permissionMode?: ExecutionMode;
+    };
+    const s = turnLog.getSession(id);
+    if (!s) return reply.code(404).send({ error: '会话不存在' });
+    const patch: Parameters<typeof turnLog.updateSession>[1] = {};
+    if (typeof body.title === 'string' && body.title.trim()) patch.title = body.title.trim().slice(0, 80);
+    if (typeof body.pinned === 'boolean') patch.pinned = body.pinned;
+    if (typeof body.modelProfileId === 'string') patch.modelProfileId = body.modelProfileId;
+    if (body.effortLevel && ['low', 'medium', 'high', 'max'].includes(body.effortLevel)) patch.effortLevel = body.effortLevel;
+    if (body.permissionMode && ['plan', 'acceptEdits', 'bypassPermissions', 'auto', 'manual', 'dontAsk'].includes(body.permissionMode)) {
+      patch.permissionMode = body.permissionMode;
+    }
+    const updated = turnLog.updateSession(id, patch);
+    return { session: updated };
+  });
+
+  app.post('/api/sessions/batch', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      action?: 'delete' | 'pin' | 'unpin' | 'export';
+      sessionIds?: string[];
+      includeTools?: boolean;
+    };
+    const ids = Array.isArray(body.sessionIds) ? body.sessionIds.filter((x): x is string => typeof x === 'string') : [];
+    if (ids.length === 0) return reply.code(400).send({ error: '请先选择至少一个会话' });
+
+    if (body.action === 'delete') {
+      let count = 0;
+      for (const sid of ids) {
+        const s = turnLog.getSession(sid);
+        if (!s) continue;
+        runtimes.getOptional(s.runtimeId)?.closeSessionProcess(sid);
+        turnLog.deleteSession(sid);
+        count++;
+      }
+      return { ok: true, action: 'delete', count };
+    }
+
+    if (body.action === 'pin' || body.action === 'unpin') {
+      const pinned = body.action === 'pin';
+      const updated: Array<ReturnType<typeof turnLog.updateSession>> = [];
+      for (const sid of ids) {
+        if (!turnLog.getSession(sid)) continue;
+        updated.push(turnLog.updateSession(sid, { pinned }));
+      }
+      return { ok: true, action: body.action, count: updated.length, sessions: updated };
+    }
+
+    if (body.action === 'export') {
+      const parts: string[] = [];
+      for (const sid of ids) {
+        const exp = formatSessionMarkdown(sid, Boolean(body.includeTools));
+        if (exp) parts.push(exp.markdown);
+      }
+      const combined = parts.join('\n\n---\n\n');
+      const filename = `kalicode_sessions_${Date.now()}.md`;
+      return { ok: true, action: 'export', count: parts.length, filename, markdown: combined };
+    }
+
+    return reply.code(400).send({ error: '不支持的批量操作类型' });
+  });
+
+  app.get('/api/sessions/:id/export', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const { includeTools } = req.query as { includeTools?: string };
+    const exp = formatSessionMarkdown(id, includeTools === 'true' || includeTools === '1');
+    if (!exp) return reply.code(404).send({ error: '会话不存在' });
+    return { ok: true, ...exp };
+  });
+
+  app.post('/api/sessions/:id/share', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as {
+      mode?: 'system-text' | 'system-file' | 'save-sdcard';
+      includeTools?: boolean;
+      markdownOverride?: string;
+      filenameOverride?: string;
+      titleOverride?: string;
+    };
+    const exp = body.markdownOverride
+      ? {
+          title: body.titleOverride || 'KaliCode 会话汇总',
+          filename: body.filenameOverride || `kalicode_sessions_${Date.now()}.md`,
+          markdown: body.markdownOverride,
+        }
+      : formatSessionMarkdown(id, Boolean(body.includeTools));
+    if (!exp) return reply.code(404).send({ error: '会话不存在' });
+
+    const token = store.get().token;
+    const bridgeHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+    const mode = body.mode ?? 'system-file';
+
+    if (mode === 'system-text') {
+      const resp = await fetch('http://127.0.0.1:8790/share', {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({ subject: exp.title, text: exp.markdown, mimeType: 'text/plain' }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const json = (await resp.json()) as Record<string, unknown>;
+      return { ok: resp.ok, mode, result: json };
+    }
+
+    // Write Markdown file to /sdcard/Download/KaliCode/sessions/<filename>
+    const writeResp = await fetch('http://127.0.0.1:8790/storage/write', {
+      method: 'POST',
+      headers: bridgeHeaders,
+      body: JSON.stringify({
+        destPath: `sessions/${exp.filename}`,
+        text: exp.markdown,
+        scanMedia: true,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const written = (await writeResp.json()) as { ok?: boolean; path?: string; error?: string };
+    if (!writeResp.ok || !written.path) {
+      return reply.code(502).send({ error: written.error || '写入手机存储失败，请检查 Android Bridge' });
+    }
+
+    if (mode === 'save-sdcard') {
+      return { ok: true, mode, path: written.path, filename: exp.filename };
+    }
+
+    const shareResp = await fetch('http://127.0.0.1:8790/share', {
+      method: 'POST',
+      headers: bridgeHeaders,
+      body: JSON.stringify({
+        subject: exp.title,
+        filePath: written.path,
+        mimeType: 'text/markdown',
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const shareJson = (await shareResp.json()) as Record<string, unknown>;
+    return { ok: shareResp.ok, mode, path: written.path, result: shareJson };
   });
 
   app.get('/api/sessions/:id/events', async (req, reply) => {
@@ -698,6 +1049,9 @@ async function main() {
 
     let finalPrompt = rawPrompt;
     const routeDecisions = [];
+    const displayAttachments: MediaAttachment[] = [];
+    const imageBlocks: Array<{ mediaType: string; base64: string }> = [];
+
     if (Array.isArray(body.attachments) && body.attachments.length) {
       const uploadDir = path.join(store.dataDir, 'uploads');
       fs.mkdirSync(uploadDir, { recursive: true });
@@ -705,6 +1059,10 @@ async function main() {
       for (const att of body.attachments) {
         if (!att || typeof att !== 'object') continue;
         let savedPath: string | undefined;
+        let uploadUrl: string | undefined;
+        let rawImageBase64: string | undefined;
+        let imageMime: string = typeof att.mime === 'string' && att.mime.startsWith('image/') ? att.mime : 'image/png';
+
         if (typeof att.path === 'string' && att.path.trim()) {
           try {
             savedPath = wsManager.policyEngine.resolveScopedFile(ws.path, att.path, wsManager.getPolicy());
@@ -717,20 +1075,36 @@ async function main() {
         } else if (typeof att.base64Data === 'string' && att.base64Data) {
           const rawName = typeof att.name === 'string' && att.name.trim() ? att.name.trim() : 'attachment';
           const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100) || 'attachment';
-          savedPath = path.join(
-            uploadDir,
-            `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${safeName}`
-          );
-          const rawB64 = att.base64Data.includes(',') ? att.base64Data.split(',')[1] : att.base64Data;
-          fs.writeFileSync(savedPath, Buffer.from(rawB64, 'base64'));
+          const fileName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${safeName}`;
+          savedPath = path.join(uploadDir, fileName);
+          uploadUrl = `/api/uploads/${encodeURIComponent(fileName)}`;
+          if (att.base64Data.startsWith('data:') && att.base64Data.includes(';base64,')) {
+            const m = att.base64Data.match(/^data:([^;]+);base64,/);
+            if (m && m[1]?.startsWith('image/')) imageMime = m[1];
+            rawImageBase64 = att.base64Data.split(';base64,')[1];
+          } else {
+            rawImageBase64 = att.base64Data.includes(',') ? att.base64Data.split(',')[1] : att.base64Data;
+          }
+          fs.writeFileSync(savedPath, Buffer.from(rawImageBase64, 'base64'));
         }
-        const enriched: MediaAttachment = { ...att, path: savedPath, base64Data: undefined };
+        const enriched: MediaAttachment = {
+          ...att,
+          path: savedPath,
+          url: uploadUrl,
+          base64Data: undefined,
+        };
+        displayAttachments.push(enriched);
         const decision = modality.evaluateRoute(modelProfile, enriched);
         routeDecisions.push(decision);
         turnLog.appendEvent(id, 'modality_routed', { decision, attachment: enriched });
+
         const attName = typeof att.name === 'string' && att.name ? att.name : '附件';
         if (att.kind === 'image' && savedPath) {
-          notes.push(`请先使用 Read 工具查看我附加的本地图片文件：${savedPath}`);
+          if (modelProfile.capabilities.image && rawImageBase64) {
+            imageBlocks.push({ mediaType: imageMime, base64: rawImageBase64 });
+          } else {
+            notes.push(`请先使用 Read 工具查看我附加的本地图片文件：${savedPath}`);
+          }
         } else if (typeof att.textContent === 'string' && att.textContent) {
           notes.push(`[附件 ${attName}]\n${att.textContent.slice(0, 6000)}`);
         } else if (savedPath) {
@@ -742,7 +1116,7 @@ async function main() {
       }
     }
 
-    if (!finalPrompt) {
+    if (!finalPrompt && imageBlocks.length === 0) {
       return reply.code(400).send({ error: '消息内容不能为空' });
     }
 
@@ -755,7 +1129,10 @@ async function main() {
         modelProfile,
         effortLevel,
         permissionMode,
-        prompt: finalPrompt,
+        prompt: finalPrompt || '请查看我发送的图片并回复。',
+        displayPrompt: rawPrompt,
+        attachments: displayAttachments.length ? displayAttachments : undefined,
+        imageBlocks: imageBlocks.length ? imageBlocks : undefined,
       })
       .catch((err) => {
         turnLog.appendEvent(id, 'turn_error', {
@@ -764,6 +1141,33 @@ async function main() {
       });
 
     return { accepted: true, session: turnLog.getSession(id), routeDecisions };
+  });
+
+  app.get('/api/sessions/:id/permissions', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const session = turnLog.getSession(id);
+    if (!session) return reply.code(404).send({ error: '会话不存在' });
+    const rt = runtimes.getOptional(session.runtimeId);
+    return { pending: rt?.listPendingPermissions(id) ?? [] };
+  });
+
+  app.post('/api/sessions/:id/permissions/:requestId', async (req, reply) => {
+    const { id, requestId } = req.params as { id: string; requestId: string };
+    const body = (req.body ?? {}) as {
+      behavior?: 'allow' | 'deny';
+      alwaysAllowTool?: boolean;
+      message?: string;
+    };
+    const session = turnLog.getSession(id);
+    if (!session) return reply.code(404).send({ error: '会话不存在' });
+    const behavior = body.behavior === 'allow' ? 'allow' : 'deny';
+    const rt = runtimes.getOptional(session.runtimeId);
+    const ok = rt?.respondPermission(id, requestId, behavior, {
+      alwaysAllowTool: Boolean(body.alwaysAllowTool),
+      message: body.message,
+    });
+    if (!ok) return reply.code(404).send({ error: '未找到待审批的权限请求或进程已结束' });
+    return { ok: true, requestId, behavior };
   });
 
   app.post('/api/sessions/:id/abort', async (req, reply) => {
@@ -788,15 +1192,7 @@ async function main() {
       useLlm?: boolean;
     };
     const ws = body.workspaceId ? wsManager.getWorkspace(body.workspaceId) : undefined;
-    let recentFiles: string[] = [];
-    if (ws) {
-      try {
-        const tree = await fileService.getFileTree(ws.id, 2);
-        recentFiles = tree.map((n) => n.path);
-      } catch {
-        // ignore
-      }
-    }
+    const recentFiles = ws ? await getCachedRecentFiles(ws.id) : [];
     return modality.calibratePrompt({
       rawText: body.rawText ?? '',
       workspaceName: ws?.name,
@@ -805,6 +1201,67 @@ async function main() {
       postProcessMode: body.postProcessMode,
       useLlm: body.useLlm ?? true,
     });
+  });
+
+  app.post('/api/input/calibrate-stream', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      rawText?: string;
+      workspaceId?: string;
+      clientPrefs?: Partial<ClientPreferences>;
+      postProcessMode?: VoicePostProcessMode;
+      useLlm?: boolean;
+    };
+    const ws = body.workspaceId ? wsManager.getWorkspace(body.workspaceId) : undefined;
+    const recentFiles = ws ? await getCachedRecentFiles(ws.id) : [];
+
+    reply.hijack();
+    const origin = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
+    const headers: Record<string, string> = {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    };
+    if (origin && isAllowedBrowserOrigin(origin)) {
+      headers['Access-Control-Allow-Origin'] = origin;
+      headers['Vary'] = 'Origin';
+    }
+    reply.raw.writeHead(200, headers);
+
+    const ac = new AbortController();
+    const onClose = () => ac.abort();
+    req.raw.on('close', onClose);
+
+    try {
+      const result = await modality.calibratePromptStream(
+        {
+          rawText: body.rawText ?? '',
+          workspaceName: ws?.name,
+          recentFiles,
+          clientPrefs: body.clientPrefs,
+          postProcessMode: body.postProcessMode,
+          useLlm: body.useLlm ?? true,
+        },
+        (delta, text) => {
+          if (!reply.raw.writableEnded) {
+            reply.raw.write(`data: ${JSON.stringify({ delta, text })}\n\n`);
+          }
+        },
+        ac.signal
+      );
+      if (!reply.raw.writableEnded) {
+        reply.raw.write(`data: ${JSON.stringify({ done: true, ...result })}\n\n`);
+      }
+    } catch {
+      if (!reply.raw.writableEnded) {
+        reply.raw.write(`data: ${JSON.stringify({ done: true, calibratedText: (body.rawText ?? '').trim(), appliedGlossary: [], llmUsed: false })}\n\n`);
+      }
+    } finally {
+      req.raw.off('close', onClose);
+      if (!reply.raw.writableEnded) {
+        reply.raw.end();
+      }
+    }
   });
 
   // --- Full Workspace File Manager & Git Diff ---
@@ -825,6 +1282,57 @@ async function main() {
       return fileService.readFile(id, relPath);
     } catch (err) {
       return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/fs/preview', async (req, reply) => {
+    const { path: targetPath, workspaceId } = req.query as { path?: string; workspaceId?: string };
+    const raw = (targetPath ?? '').trim();
+    if (!raw) return reply.code(400).send({ error: 'path 参数不能为空' });
+    try {
+      return fileService.previewPath(raw, workspaceId);
+    } catch (localErr) {
+      // Fallback to Android Bridge for /sdcard/... or /storage/... paths not directly mounted inside Kali chroot
+      if (raw.startsWith('/sdcard/') || raw.startsWith('/storage/')) {
+        try {
+          const ext = path.extname(raw).toLowerCase();
+          const imgMap: Record<string, string> = {
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.webp': 'image/webp',
+            '.gif': 'image/gif',
+          };
+          const isImg = Boolean(imgMap[ext]);
+          const token = store.get().token;
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (token) headers.Authorization = `Bearer ${token}`;
+          const resp = await fetch('http://127.0.0.1:8790/storage/read', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ path: raw, mode: isImg ? 'base64' : 'text', maxBytes: isImg ? 4 * 1024 * 1024 : 512 * 1024 }),
+            signal: AbortSignal.timeout(10_000),
+          });
+          const data = (await resp.json()) as Record<string, unknown>;
+          if (resp.ok && data.ok) {
+            const isMd = ext === '.md' || ext === '.mdx' || ext === '.markdown';
+            return {
+              ok: true,
+              path: raw,
+              displayPath: raw,
+              name: path.basename(raw),
+              kind: isImg ? 'image' : isMd ? 'markdown' : 'text',
+              mimeType: isImg ? imgMap[ext] : isMd ? 'text/markdown' : 'text/plain',
+              size: Number(data.size ?? 0),
+              content: String(isImg ? (data.base64 ?? data.content ?? '') : (data.text ?? data.content ?? '')),
+              truncated: Boolean(data.truncated),
+            };
+          }
+        } catch {
+          // fall through to local error
+        }
+      }
+      return reply.code(404).send({ error: localErr instanceof Error ? localErr.message : String(localErr) });
     }
   });
 
@@ -908,7 +1416,7 @@ async function main() {
   // --- Targets, Debug Proxy & Feedback ---
   app.get('/api/targets', async () => {
     const workspaces = await wsManager.listWorkspaces();
-    const ignore = new Set([cfg.port, cfg.debugProxyPort, cfg.asrWorkerPort]);
+    const ignore = new Set([cfg.port, cfg.debugProxyPort, cfg.asrWorkerPort, 8790, 8791]);
     const targets = await targetRegistry.scanNow(workspaces, ignore);
     return { targets, debugProxy: debugProxy.getStatus() };
   });
@@ -1026,6 +1534,9 @@ async function main() {
         conn.sessions.add(msg.sessionId);
         const events = turnLog.replaySince(msg.sessionId, msg.lastSeq ?? 0);
         sendMsg(ws, { type: 'replay_batch', sessionId: msg.sessionId, events, session });
+        for (const pending of claudeRuntime.listPendingPermissions(msg.sessionId)) {
+          sendMsg(ws, { type: 'permission_request', request: pending });
+        }
       } else if (msg.type === 'unsubscribe_session') {
         conn.sessions.delete(msg.sessionId);
       } else if (msg.type === 'subscribe_workspace') {
@@ -1094,6 +1605,35 @@ async function main() {
     broadcast({ type: 'slash_commands_updated', commands });
   });
 
+  claudeRuntime.onStreamDelta((ev) => {
+    for (const c of clients) {
+      if (c.sessions.has(ev.sessionId)) {
+        sendMsg(c.ws, { type: 'stream_delta', sessionId: ev.sessionId, kind: ev.kind, delta: ev.delta });
+      }
+    }
+  });
+
+  claudeRuntime.onPermissionRequest((request) => {
+    for (const c of clients) {
+      if (c.sessions.has(request.sessionId)) {
+        sendMsg(c.ws, { type: 'permission_request', request });
+      }
+    }
+  });
+
+  claudeRuntime.onPermissionResolved((ev) => {
+    for (const c of clients) {
+      if (c.sessions.has(ev.sessionId)) {
+        sendMsg(c.ws, {
+          type: 'permission_resolved',
+          sessionId: ev.sessionId,
+          requestId: ev.requestId,
+          behavior: ev.behavior,
+        });
+      }
+    }
+  });
+
   fileService.onFsChanged((workspaceId, paths) => {
     for (const c of clients) {
       if (c.workspaces.has(workspaceId)) sendMsg(c.ws, { type: 'fs_changed', workspaceId, paths });
@@ -1103,7 +1643,7 @@ async function main() {
   targetRegistry.onTargetsUpdated((targets) => broadcast({ type: 'targets_updated', targets }));
   feedbackBus.onFeedback((item) => broadcast({ type: 'feedback_received', item }));
 
-  const ignorePorts = new Set([cfg.port, cfg.debugProxyPort, cfg.asrWorkerPort]);
+  const ignorePorts = new Set([cfg.port, cfg.debugProxyPort, cfg.asrWorkerPort, 8790, 8791]);
   targetRegistry.startPolling(() => wsManager.listWorkspaces(), ignorePorts, 4000);
 
   console.log(

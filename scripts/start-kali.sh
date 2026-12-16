@@ -6,6 +6,19 @@ LOG_FILE="/home/dev/.kalicode/daemon.log"
 mkdir -p /home/dev/.kalicode /home/dev/workspace
 chown -R 20000:20000 /home/dev/.kalicode /home/dev/workspace "$APP_DIR"
 
+# Ensure fast, Wi-Fi-independent DNS inside Kali chroot (avoids 5s stall on stale router IPs like 192.168.x.1)
+cat > /etc/resolv.conf << 'EOF'
+options timeout:1 attempts:2
+nameserver 223.5.5.5
+nameserver 119.29.29.29
+nameserver 114.114.114.114
+nameserver 8.8.8.8
+EOF
+
+# Ensure /tmp/tmux-0 has safe owner & permissions (root:root 0700) before invoking tmux
+chown 0:0 /tmp/tmux-0 2>/dev/null || true
+chmod 700 /tmp/tmux-0 2>/dev/null || true
+
 # Stop any prior kalicode tmux session, daemon, or stale ASR worker
 tmux kill-session -t kalicode 2>/dev/null || true
 pkill -f "dist/server.js" 2>/dev/null || true

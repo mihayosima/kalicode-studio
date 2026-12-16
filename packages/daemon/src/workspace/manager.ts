@@ -91,7 +91,7 @@ export class WorkspaceManager {
             lastOpenedAt: 0,
             defaultRuntime: 'claude-code',
             defaultModelProfileId: this.store.getModelProfile().id,
-            defaultPermissionMode: 'acceptEdits',
+            defaultPermissionMode: cfg.defaultPermissionMode ?? 'bypassPermissions',
           };
           mutated = true;
         }
@@ -101,6 +101,11 @@ export class WorkspaceManager {
     // Filter out workspaces that no longer exist or violate updated policy
     const validRecords: WorkspaceRecord[] = [];
     for (const ws of Object.values(map)) {
+      if (ws.kind === 'quick-chat') {
+        if (!fs.existsSync(ws.path)) fs.mkdirSync(ws.path, { recursive: true });
+        validRecords.push({ ...ws, gitBranch: undefined, dirtyCount: 0 });
+        continue;
+      }
       const check = this.policyEngine.validatePath(ws.path, policy, { mustExist: true, kind: ws.kind });
       if (!check.allowed) continue;
       const gitInfo = await inspectGit(ws.path);
@@ -127,9 +132,43 @@ export class WorkspaceManager {
   getWorkspace(id: string): WorkspaceRecord | undefined {
     const ws = this.store.get().workspaces[id];
     if (!ws) return undefined;
+    if (ws.kind === 'quick-chat') {
+      if (!fs.existsSync(ws.path)) fs.mkdirSync(ws.path, { recursive: true });
+      return ws;
+    }
     const check = this.policyEngine.validatePath(ws.path, this.getPolicy(), { mustExist: true, kind: ws.kind });
     if (!check.allowed) return undefined;
     return ws;
+  }
+
+  ensureQuickChatWorkspace(): WorkspaceRecord {
+    const cfg = this.store.get();
+    const existing = Object.values(cfg.workspaces).find((w) => w.kind === 'quick-chat');
+    if (existing) {
+      if (!fs.existsSync(existing.path)) fs.mkdirSync(existing.path, { recursive: true });
+      return existing;
+    }
+    const dir = path.join(this.store.dataDir, 'quick-chat');
+    fs.mkdirSync(dir, { recursive: true });
+    const id = 'ws_quick_chat';
+    const record: WorkspaceRecord = {
+      id,
+      name: 'Chat',
+      path: dir,
+      kind: 'quick-chat',
+      pinned: false,
+      lastOpenedAt: Date.now(),
+      defaultRuntime: 'claude-code',
+      defaultModelProfileId: this.store.getModelProfile().id,
+      defaultPermissionMode: cfg.defaultPermissionMode ?? 'bypassPermissions',
+    };
+    this.store.update({
+      workspaces: {
+        ...cfg.workspaces,
+        [id]: record,
+      },
+    });
+    return record;
   }
 
   async createWorkspace(params: {
@@ -152,7 +191,7 @@ export class WorkspaceManager {
     }
 
     fs.mkdirSync(check.realPath, { recursive: true });
-    if (params.gitInit !== false && !fs.existsSync(path.join(check.realPath, '.git'))) {
+    if (params.gitInit === true && !fs.existsSync(path.join(check.realPath, '.git'))) {
       await execFileAsync('git', ['init', '-q'], { cwd: check.realPath, timeout: 5000 }).catch(() => {});
     }
 
@@ -241,7 +280,8 @@ export class WorkspaceManager {
       lastOpenedAt: Date.now(),
       defaultRuntime: existing?.defaultRuntime ?? 'claude-code',
       defaultModelProfileId: existing?.defaultModelProfileId ?? this.store.getModelProfile().id,
-      defaultPermissionMode: opts.defaultPermissionMode ?? existing?.defaultPermissionMode ?? 'acceptEdits',
+      defaultPermissionMode:
+        opts.defaultPermissionMode ?? existing?.defaultPermissionMode ?? cfg.defaultPermissionMode ?? 'bypassPermissions',
       ...gitInfo,
     };
 
@@ -322,7 +362,7 @@ export class WorkspaceManager {
 
     const check = this.policyEngine.validatePath(targetPath, this.getPolicy(), {
       mustExist: false,
-      kind: existing.kind,
+      kind: existing.kind === 'quick-chat' ? 'code' : existing.kind,
     });
     if (!check.allowed || !check.realPath) {
       throw new Error(check.reason ?? '目标目录未通过安全策略校验');
@@ -374,7 +414,7 @@ export class WorkspaceManager {
     const policy = this.getPolicy();
     const check = this.policyEngine.validatePath(existing.path, policy, {
       mustExist: true,
-      kind: existing.kind,
+      kind: existing.kind === 'quick-chat' ? 'code' : existing.kind,
     });
     if (!check.allowed || !check.realPath) {
       throw new Error(check.reason ?? '目标目录未通过安全删除校验');

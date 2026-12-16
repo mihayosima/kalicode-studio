@@ -3,10 +3,16 @@ import {
   Check,
   ChevronRight,
   Copy,
+  Download,
   Edit3,
   EyeOff,
+  FileText,
+  FolderCode,
+  FolderPlus,
   MessageSquare,
   Pin,
+  Share2,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -22,7 +28,12 @@ import type {
 import type { KaliCodeClient } from '../api/client';
 import { MODE_LABELS, platformBridge } from '../platform/bridge';
 
-export type QuickSheetKind = null | 'model' | 'workspace' | 'history';
+export type QuickSheetKind = null | 'model' | 'workspace' | 'history' | 'new-session' | 'share';
+
+export function formatShortPath(p?: string | null): string {
+  if (!p) return '';
+  return p.replace(/^\/home\/[^/]+/, '~');
+}
 
 export const EFFORT_LABELS: Record<EffortLevel, { label: string; hint: string }> = {
   low: { label: '低', hint: '极速响应' },
@@ -236,6 +247,7 @@ export function NewWorkspaceSheet({
 }) {
   const [tab, setTab] = useState<'create' | 'clone' | 'import'>('create');
   const [name, setName] = useState('');
+  const [gitInit, setGitInit] = useState(false);
   const [repoUrl, setRepoUrl] = useState('');
   const [importPath, setImportPath] = useState('');
   const [validation, setValidation] = useState<PolicyValidationResult | null>(null);
@@ -250,7 +262,7 @@ export function NewWorkspaceSheet({
     try {
       let res: { workspace: WorkspaceRecord };
       if (tab === 'create') {
-        res = await client.createWorkspace({ action: 'create', parentRoot: defaultRoot, name, gitInit: true });
+        res = await client.createWorkspace({ action: 'create', parentRoot: defaultRoot, name, gitInit });
       } else if (tab === 'clone') {
         res = await client.createWorkspace({ action: 'clone', parentRoot: defaultRoot, repoUrl, name: name || undefined });
       } else {
@@ -258,6 +270,7 @@ export function NewWorkspaceSheet({
       }
       platformBridge.haptic('medium');
       setName('');
+      setGitInit(false);
       setRepoUrl('');
       setImportPath('');
       setValidation(null);
@@ -301,22 +314,31 @@ export function NewWorkspaceSheet({
 
       {tab === 'create' && (
         <div className="space-y-3">
-          <div className="text-[var(--fg-muted)]">
-            将创建在安全目录 <code className="font-mono text-[var(--fg)]">{defaultRoot}</code> 下并初始化 Git。
+          <div className="text-[11px] font-mono text-[var(--fg-muted)] px-0.5 truncate">
+            {formatShortPath(defaultRoot)}/
           </div>
           <input
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="项目名称，例如 my-app"
+            placeholder="目录名称，例如 my-app"
             className="w-full px-3.5 py-3 rounded-xl bg-[var(--surface-1)] border border-[var(--line)] text-sm text-[var(--fg)] focus:outline-none"
           />
+          <label className="flex items-center justify-between gap-3 px-3.5 py-3 rounded-xl bg-[var(--surface-1)] border border-[var(--line)] cursor-pointer">
+            <span className="text-[13px] font-medium text-[var(--fg)]">初始化 Git 仓库</span>
+            <input
+              type="checkbox"
+              checked={gitInit}
+              onChange={(e) => setGitInit(e.target.checked)}
+              className="w-4 h-4 accent-[var(--accent)]"
+            />
+          </label>
           <button
             type="button"
             disabled={busy || !name.trim()}
             onClick={handleSubmit}
             className="w-full py-3 rounded-xl bg-[var(--cta-bg)] text-[var(--cta-fg)] text-sm font-medium disabled:opacity-40 cursor-pointer"
           >
-            {busy ? '创建中...' : '创建并进入'}
+            {busy ? '创建中...' : '创建'}
           </button>
         </div>
       )}
@@ -619,10 +641,7 @@ export function WorkspaceManageSheet({
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--surface-1)] border border-[var(--line)] text-sm text-[var(--fg)] focus:outline-none"
                 />
                 <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-xs font-medium text-[var(--fg)]">同步重命名磁盘目录</div>
-                    <div className="text-[11px] text-[var(--fg-muted)]">关闭则仅修改显示名称，不改动目录路径</div>
-                  </div>
+                  <span className="text-xs font-medium text-[var(--fg)]">同步重命名磁盘目录</span>
                   <button
                     type="button"
                     onClick={() => {
@@ -677,7 +696,7 @@ export function WorkspaceManageSheet({
                 </div>
                 <div className="min-w-0">
                   <div className="text-[14px] font-medium text-[var(--fg)]">移出列表</div>
-                  <div className="text-[11px] text-[var(--fg-muted)]">仅从首页隐藏，完整保留磁盘代码</div>
+                  <div className="text-[11px] text-[var(--fg-muted)]">保留本地文件</div>
                 </div>
               </div>
             </button>
@@ -699,7 +718,7 @@ export function WorkspaceManageSheet({
                 </div>
                 <div className="min-w-0">
                   <div className="text-[14px] font-medium text-[var(--danger)]">彻底删除项目</div>
-                  <div className="text-[11px] text-[var(--fg-muted)]">永久删除磁盘目录并清空关联对话</div>
+                  <div className="text-[11px] text-[var(--fg-muted)]">删除目录及关联对话</div>
                 </div>
               </div>
             </button>
@@ -729,6 +748,266 @@ export function WorkspaceManageSheet({
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+    </SheetFrame>
+  );
+}
+
+// 5. New Session Picker Sheet (Chat or Code + Directory Picker)
+export function NewSessionPickerSheet({
+  open,
+  onClose,
+  initialKind = 'chat',
+  workspaces,
+  onCreateSession,
+  onCreateWorkspace,
+}: {
+  open: boolean;
+  onClose: () => void;
+  initialKind?: 'chat' | 'code';
+  workspaces: WorkspaceRecord[];
+  onCreateSession: (kind: 'chat' | 'code', workspace: WorkspaceRecord | null) => void;
+  onCreateWorkspace: (kind: 'chat' | 'code') => void;
+}) {
+  const [kind, setKind] = useState<'chat' | 'code'>(initialKind);
+
+  useEffect(() => {
+    if (open) setKind(initialKind);
+  }, [open, initialKind]);
+
+  const codeWorkspaces = workspaces.filter((w) => w.kind !== 'quick-chat');
+
+  return (
+    <SheetFrame open={open} title="新建会话" onClose={onClose}>
+      <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--surface-1)] border border-[var(--line)]">
+        {(
+          [
+            ['chat', 'Chat'],
+            ['code', 'Code'],
+          ] as const
+        ).map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            onClick={() => {
+              platformBridge.haptic('light');
+              setKind(k);
+            }}
+            className={`py-2 rounded-lg text-xs font-semibold cursor-pointer transition inline-flex items-center justify-center gap-1.5 ${
+              kind === k ? 'bg-[var(--surface-3)] text-[var(--fg)]' : 'text-[var(--fg-muted)]'
+            }`}
+          >
+            {k === 'chat' ? <Sparkles className="w-3.5 h-3.5" /> : <FolderCode className="w-3.5 h-3.5" />}
+            <span>{label}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="space-y-2">
+        <div className="px-1 text-xs font-medium text-[var(--fg-muted)]">选择目录</div>
+        <div className="grouped-list">
+          {kind === 'chat' && (
+            <button
+              type="button"
+              onClick={() => {
+                platformBridge.haptic('light');
+                onClose();
+                onCreateSession('chat', null);
+              }}
+              className="grouped-row grouped-row-icon w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-2)] transition cursor-pointer"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Sparkles className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[14px] font-medium text-[var(--fg)] truncate">默认目录</div>
+                  <div className="text-[11px] font-mono text-[var(--fg-muted)] truncate">~/.kalicode/quick-chat</div>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-[var(--fg-faint)] shrink-0" />
+            </button>
+          )}
+
+          {codeWorkspaces.map((ws) => (
+            <button
+              key={ws.id}
+              type="button"
+              onClick={() => {
+                platformBridge.haptic('light');
+                onClose();
+                onCreateSession(kind, ws);
+              }}
+              className="grouped-row grouped-row-icon w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-2)] transition cursor-pointer"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <FolderCode className="w-4 h-4 text-[var(--fg-muted)] shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[14px] font-medium text-[var(--fg)] truncate">{ws.name}</div>
+                  <div className="text-[11px] font-mono text-[var(--fg-muted)] truncate">
+                    {formatShortPath(ws.path)}
+                  </div>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-[var(--fg-faint)] shrink-0" />
+            </button>
+          ))}
+
+          {kind === 'code' && codeWorkspaces.length === 0 && (
+            <div className="px-4 py-5 text-center text-xs text-[var(--fg-muted)]">暂无目录</div>
+          )}
+        </div>
+      </div>
+
+      <button
+        type="button"
+        onClick={() => {
+          platformBridge.haptic('light');
+          onClose();
+          onCreateWorkspace(kind);
+        }}
+        className="w-full py-3 rounded-xl bg-[var(--surface-1)] border border-[var(--line)] text-[13px] font-medium text-[var(--fg)] inline-flex items-center justify-center gap-2 cursor-pointer pressable"
+      >
+        <FolderPlus className="w-4 h-4 text-[var(--fg-muted)]" />
+        <span>新建 / 克隆 / 导入目录</span>
+      </button>
+    </SheetFrame>
+  );
+}
+
+// 6. Share Session Sheet (Single or Batch Export)
+export function ShareSessionSheet({
+  open,
+  onClose,
+  client,
+  target,
+  onToast,
+}: {
+  open: boolean;
+  onClose: () => void;
+  client: KaliCodeClient;
+  target: {
+    sessionId: string;
+    title: string;
+    batchMarkdown?: string;
+    batchFilename?: string;
+    batchCount?: number;
+  } | null;
+  onToast: (msg: string) => void;
+}) {
+  const [includeTools, setIncludeTools] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const runAction = async (kind: 'copy' | 'system-file' | 'system-text' | 'save-sdcard') => {
+    if (!target) return;
+    setBusy(true);
+    try {
+      if (kind === 'copy') {
+        const md =
+          target.batchMarkdown ??
+          (await client.exportSession(target.sessionId, includeTools)).markdown;
+        await platformBridge.copyText(md);
+        platformBridge.haptic('light');
+        onToast('已复制 Markdown 到剪贴板');
+        onClose();
+        return;
+      }
+
+      const res = await client.shareSession(target.sessionId, {
+        mode: kind,
+        includeTools,
+        markdownOverride: target.batchMarkdown,
+        filenameOverride: target.batchFilename,
+        titleOverride: target.title,
+      });
+      platformBridge.haptic('medium');
+      if (kind === 'save-sdcard') {
+        onToast(`已导出到 ${res.path || '/sdcard/Download/KaliCode/sessions/'}`);
+      } else {
+        onToast('已调起 Android 系统分享');
+      }
+      onClose();
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : '分享失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <SheetFrame open={open && Boolean(target)} title="分享会话" onClose={onClose}>
+      {target && (
+        <div className="space-y-4">
+          <div className="grouped-list px-4 py-3">
+            <div className="text-[14px] font-semibold text-[var(--fg)] truncate">{target.title}</div>
+            {target.batchCount && (
+              <div className="text-[11px] text-[var(--fg-muted)] mt-0.5">{target.batchCount} 个会话</div>
+            )}
+          </div>
+
+          {!target.batchMarkdown && (
+            <label className="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-[var(--surface-1)] border border-[var(--line)] cursor-pointer">
+              <span className="text-[13px] font-medium text-[var(--fg)]">附带工具调用记录</span>
+              <input
+                type="checkbox"
+                checked={includeTools}
+                onChange={(e) => setIncludeTools(e.target.checked)}
+                className="w-4 h-4 accent-[var(--accent)]"
+              />
+            </label>
+          )}
+
+          <div className="grouped-list">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void runAction('system-file')}
+              className="grouped-row grouped-row-icon w-full px-4 py-3.5 flex items-center gap-3 text-left hover:bg-[var(--surface-2)] transition cursor-pointer disabled:opacity-40"
+            >
+              <div className="w-8 h-8 rounded-lg bg-[var(--accent-soft)] flex items-center justify-center shrink-0">
+                <Share2 className="w-4 h-4 text-[var(--accent)]" />
+              </div>
+              <span className="text-[14px] font-medium text-[var(--fg)]">分享 Markdown 文件</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void runAction('system-text')}
+              className="grouped-row grouped-row-icon w-full px-4 py-3.5 flex items-center gap-3 text-left hover:bg-[var(--surface-2)] transition cursor-pointer disabled:opacity-40"
+            >
+              <div className="w-8 h-8 rounded-lg bg-[var(--surface-2)] flex items-center justify-center shrink-0">
+                <FileText className="w-4 h-4 text-[var(--fg-muted)]" />
+              </div>
+              <span className="text-[14px] font-medium text-[var(--fg)]">分享纯文本</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void runAction('copy')}
+              className="grouped-row grouped-row-icon w-full px-4 py-3.5 flex items-center gap-3 text-left hover:bg-[var(--surface-2)] transition cursor-pointer disabled:opacity-40"
+            >
+              <div className="w-8 h-8 rounded-lg bg-[var(--surface-2)] flex items-center justify-center shrink-0">
+                <Copy className="w-4 h-4 text-[var(--fg-muted)]" />
+              </div>
+              <span className="text-[14px] font-medium text-[var(--fg)]">复制 Markdown</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void runAction('save-sdcard')}
+              className="grouped-row grouped-row-icon w-full px-4 py-3.5 flex items-center gap-3 text-left hover:bg-[var(--surface-2)] transition cursor-pointer disabled:opacity-40"
+            >
+              <div className="w-8 h-8 rounded-lg bg-[var(--surface-2)] flex items-center justify-center shrink-0">
+                <Download className="w-4 h-4 text-[var(--fg-muted)]" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[14px] font-medium text-[var(--fg)]">保存到下载目录</div>
+                <div className="text-[11px] font-mono text-[var(--fg-muted)] truncate">/sdcard/Download/KaliCode/sessions/</div>
+              </div>
+            </button>
           </div>
         </div>
       )}

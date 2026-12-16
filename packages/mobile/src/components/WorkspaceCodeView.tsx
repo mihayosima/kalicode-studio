@@ -25,6 +25,7 @@ interface WorkspaceCodeViewProps {
   client: KaliCodeClient;
   workspace: WorkspaceRecord;
   gitFiles: GitFileStatus[];
+  filesOnly?: boolean;
   focusFileRequest?: { path: string; seq: number } | null;
   onRefreshGit: () => void;
   onAskAboutFile: (filePath: string) => void;
@@ -40,13 +41,16 @@ export function WorkspaceCodeView({
   client,
   workspace,
   gitFiles,
+  filesOnly = false,
   focusFileRequest,
   onRefreshGit,
   onAskAboutFile,
   onToast,
   previewMock,
 }: WorkspaceCodeViewProps) {
-  const [subTab, setSubTab] = useState<'diff' | 'files'>(gitFiles.length > 0 ? 'diff' : 'files');
+  const [subTab, setSubTab] = useState<'diff' | 'files'>(
+    filesOnly ? 'files' : gitFiles.length > 0 ? 'diff' : 'files'
+  );
   const [tree, setTree] = useState<FileTreeNode[]>(previewMock?.tree ?? []);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ src: true, 'src/components': true });
   const [searchQ, setSearchQ] = useState('');
@@ -84,13 +88,17 @@ export function WorkspaceCodeView({
   };
 
   useEffect(() => {
+    if (filesOnly) setSubTab('files');
+  }, [filesOnly]);
+
+  useEffect(() => {
     void loadTree();
   }, [workspace.id]);
 
   useEffect(() => {
     if (!focusFileRequest?.path) return;
     const rel = focusFileRequest.path.replace(workspace.path + '/', '').replace(/^\/+/, '');
-    if (gitFiles.some((f) => f.path === rel || focusFileRequest.path.endsWith(f.path))) {
+    if (!filesOnly && gitFiles.some((f) => f.path === rel || focusFileRequest.path.endsWith(f.path))) {
       const matched = gitFiles.find((f) => f.path === rel || focusFileRequest.path.endsWith(f.path))!;
       setSubTab('diff');
       void openDiffViewer(matched.path);
@@ -393,26 +401,33 @@ export function WorkspaceCodeView({
     <div className="h-full flex flex-col overflow-hidden">
       {/* Sub-toolbar: Diff vs All Files + Quick Create */}
       <div className="px-4 py-2.5 flex items-center justify-between gap-2 shrink-0">
-        <div className="inline-flex p-0.5 rounded-xl bg-[var(--surface-1)] border border-[var(--line)]">
-          <button
-            type="button"
-            onClick={() => setSubTab('diff')}
-            className={`px-3 py-1 rounded-[10px] text-xs font-medium transition cursor-pointer ${
-              subTab === 'diff' ? 'bg-[var(--surface-3)] text-[var(--fg)]' : 'text-[var(--fg-muted)]'
-            }`}
-          >
-            待审改动{gitFiles.length > 0 ? ` (${gitFiles.length})` : ''}
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('files')}
-            className={`px-3 py-1 rounded-[10px] text-xs font-medium transition cursor-pointer ${
-              subTab === 'files' ? 'bg-[var(--surface-3)] text-[var(--fg)]' : 'text-[var(--fg-muted)]'
-            }`}
-          >
-            全部文件
-          </button>
-        </div>
+        {filesOnly ? (
+          <div className="min-w-0 flex items-center gap-1.5 text-xs font-medium text-[var(--fg-muted)]">
+            <Folder className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate font-mono">{workspace.path}</span>
+          </div>
+        ) : (
+          <div className="inline-flex p-0.5 rounded-xl bg-[var(--surface-1)] border border-[var(--line)]">
+            <button
+              type="button"
+              onClick={() => setSubTab('diff')}
+              className={`px-3 py-1 rounded-[10px] text-xs font-medium transition cursor-pointer ${
+                subTab === 'diff' ? 'bg-[var(--surface-3)] text-[var(--fg)]' : 'text-[var(--fg-muted)]'
+              }`}
+            >
+              待审改动{gitFiles.length > 0 ? ` (${gitFiles.length})` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('files')}
+              className={`px-3 py-1 rounded-[10px] text-xs font-medium transition cursor-pointer ${
+                subTab === 'files' ? 'bg-[var(--surface-3)] text-[var(--fg)]' : 'text-[var(--fg-muted)]'
+              }`}
+            >
+              全部文件
+            </button>
+          </div>
+        )}
 
         <div className="flex items-center gap-1">
           <button

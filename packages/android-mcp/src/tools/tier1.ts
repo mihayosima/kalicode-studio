@@ -1,5 +1,6 @@
+import fs from 'node:fs';
 import os from 'node:os';
-import { callChannelA, callChannelB, loadMcpConfig, probeChannelHealth } from '../bridgeClient.js';
+import { callBridge, callChannelA, callChannelB, loadLocalConfig, loadMcpConfig, probeBridgeHealth } from '../bridgeClient.js';
 import { jsonText, type AndroidCapabilityTool, type AndroidCapabilityTier, type AndroidToolRegistry, type McpContentBlock } from '../types.js';
 import {
   attachMeta,
@@ -240,21 +241,20 @@ export function createTier1Tools(registry: AndroidToolRegistry, getEnabledTiers:
     {
       name: 'android_bridge_status',
       tier: 'tier1-readonly',
-      description: 'Check KaliCode Android MCP dual-channel bridge status (Channel A App Bridge :8790 & Channel B Host Root Daemon :8791), Accessibility/Notification readiness, and enabled tools.',
+      description: 'Check KaliCode unified Android Bridge (:8790) status, root/Accessibility/Notification readiness, and enabled tools.',
       inputSchema: { type: 'object', properties: {} },
       async execute() {
         const cfg = loadMcpConfig();
         const enabled = getEnabledTiers();
-        const health = await probeChannelHealth();
+        const health = await probeBridgeHealth();
         return jsonText({
           bridge: 'kalicode-android-mcp',
-          version: '0.2.0',
+          version: '0.3.0',
           user: os.userInfo().username,
           uid: typeof process.getuid === 'function' ? process.getuid() : -1,
           enabled: cfg.enabled,
           enabledTiers: Array.from(enabled),
-          channelA: health.channelA,
-          channelB: health.channelB,
+          bridgeHealth: health,
           registeredTools: registry.list(enabled).map((t: AndroidCapabilityTool) => t.name),
         }, false, { maxChars: 4000 });
       },
@@ -722,6 +722,209 @@ export function createTier1Tools(registry: AndroidToolRegistry, getEnabledTiers:
           }
         }
         return { content };
+      },
+    },
+    {
+      name: 'android_web_console_errors',
+      tier: 'tier1-readonly',
+      description:
+        'Read captured browser console/runtime errors from KaliCode Debug Proxy (:8788) and list active local web preview ports.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          limit: { type: 'number', description: 'Max error items to return (default 15, max 50).' },
+          detail: detailProp,
+        },
+      },
+      async execute(args: Record<string, any> = {}) {
+        const detail = normalizeDetail(args.detail);
+        const limit = clampInt(args.limit, 15, 1, 50);
+        const token = process.env.KALICODE_TOKEN || loadLocalConfig().token || '';
+        const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+        const [fbResp, tgtResp] = await Promise.all([
+          fetch('http://127.0.0.1:8787/api/feedback', { headers, signal: AbortSignal.timeout(5000) }),
+          fetch('http://127.0.0.1:8787/api/targets', { headers, signal: AbortSignal.timeout(5000) }),
+        ]);
+        const fbJson = (await fbResp.json()) as { items?: any[] };
+        const tgtJson = (await tgtResp.json()) as { targets?: any[]; debugProxy?: any };
+        const items = Array.isArray(fbJson.items) ? fbJson.items.slice(0, limit) : [];
+        return jsonText(
+          {
+            ok: true,
+            debugProxy: tgtJson.debugProxy,
+            webTargets: (tgtJson.targets ?? []).filter((t: any) => t.kind === 'web-server'),
+            errorCount: items.length,
+            errors: items,
+          },
+          false,
+          { detail, maxChars: detailBudget(detail), maxArrayItems: limit }
+        );
+      },
+    },
+    {
+      name: 'android_audio_transcribe',
+      tier: 'tier1-readonly',
+      description:
+        'Transcribe a local audio file (WAV 16kHz preferred; from Kali path or Android /sdcard path) using the local offline SenseVoice ASR worker (:8789).',
+      inputSchema: {
+        type: 'object',
+        required: ['path'],
+        properties: {
+          path: { type: 'string', description: 'Path to audio file in Kali or Android /sdcard.' },
+        },
+      },
+      async execute(args: Record<string, any> = {}) {
+        const rawPath = String(args.path ?? '').trim();
+        if (!rawPath) return jsonText({ ok: false, error: 'path is required' }, true);
+
+        let localPath = rawPath;
+        if (!fs.existsSync(localPath) && (rawPath.startsWith('/sdcard') || rawPath.startsWith('/storage/'))) {
+          const copied = await callBridge<{ kaliPath?: string }>('POST', '/storage/read', {
+            path: rawPath,
+            mode: 'copy-to-kali',
+          }, 30_000);
+          if (copied.kaliPath) localPath = copied.kaliPath;
+        }
+        if (!fs.existsSync(localPath)) {
+          return jsonText({ ok: false, error: `Audio file not found: ${rawPath}` }, true);
+        }
+
+        // Ensure local SenseVoice ASR worker is warmed up
+        const token = process.env.KALICODE_TOKEN || loadLocalConfig().token || '';
+        const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+        await fetch('http://127.0.0.1:8787/api/voice/warmup', {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: '{}',
+          signal: AbortSignal.timeout(15_000),
+        }).catch(() => {});
+
+        const bytes = fs.readFileSync(localPath);
+        const resp = await fetch('http://127.0.0.1:8789/transcribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'audio/wav' },
+          body: bytes,
+          signal: AbortSignal.timeout(30_000),
+        });
+        const result = (await resp.json()) as { text?: string; error?: string };
+        if (!resp.ok) {
+          return jsonText({ ok: false, error: result.error || `ASR HTTP ${resp.status}` }, true);
+        }
+        return jsonText({ ok: true, path: rawPath, text: (result.text ?? '').trim() });
+      },
+    },
+    {
+      name: 'android_location_get',
+      tier: 'tier1-readonly',
+      description:
+        'Get the phone GPS/network geographic location (latitude, longitude, accuracy, provider, optional Chinese reverse-geocoded address). Uses cached fix by default for speed; set fresh=true for a new GPS/network fix.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          fresh: {
+            type: 'boolean',
+            description: 'Request a fresh single location fix instead of cached last-known location (default false).',
+          },
+          timeoutMs: {
+            type: 'number',
+            description: 'Timeout in ms when fresh=true (default 8000, max 20000).',
+          },
+          geocode: {
+            type: 'boolean',
+            description: 'Reverse-geocode coordinates into human-readable city/street address (default true).',
+          },
+        },
+      },
+      async execute(args: Record<string, any> = {}) {
+        const timeoutMs = clampInt(args.timeoutMs, 8000, 1500, 20_000);
+        const data = await callBridge(
+          'POST',
+          '/location/get',
+          {
+            fresh: Boolean(args.fresh),
+            timeoutMs,
+            geocode: args.geocode !== false,
+          },
+          timeoutMs + 6000
+        );
+        return jsonText(data, !data.ok);
+      },
+    },
+    {
+      name: 'android_photos_query',
+      tier: 'tier1-readonly',
+      description:
+        'Query Android MediaStore photos/screenshots/videos by album (e.g. Screenshots, Camera, WeiXin), filename, or recent hours. Optionally returns up to 4 compact JPEG thumbnails directly as image blocks.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          album: {
+            type: 'string',
+            description: 'Optional album/bucket substring (e.g. Screenshots, Camera, WeiXin, Download).',
+          },
+          query: {
+            type: 'string',
+            description: 'Optional filename substring filter.',
+          },
+          mediaType: {
+            type: 'string',
+            enum: ['image', 'video', 'all'],
+            description: 'Media type filter (default image).',
+          },
+          sinceHours: {
+            type: 'number',
+            description: 'Optional filter: only items modified within the last N hours.',
+          },
+          limit: {
+            type: 'number',
+            description: 'Max items to return (default 12, max 50).',
+          },
+          offset: offsetProp,
+          includeThumbnail: {
+            type: 'boolean',
+            description: 'Attach JPEG thumbnails (max 4 images) so you can inspect photos directly (default false).',
+          },
+          thumbnailMaxWidth: {
+            type: 'number',
+            description: 'Max thumbnail width in px when includeThumbnail=true (default 320, max 640).',
+          },
+        },
+      },
+      async execute(args: Record<string, any> = {}) {
+        const limit = clampInt(args.limit, 12, 1, 50);
+        const offset = clampInt(args.offset, 0, 0, 2000);
+        const includeThumbnail = Boolean(args.includeThumbnail);
+        const data = await callBridge<any>('POST', '/photos/query', {
+          album: typeof args.album === 'string' ? args.album : '',
+          query: typeof args.query === 'string' ? args.query : '',
+          mediaType: typeof args.mediaType === 'string' ? args.mediaType : 'image',
+          sinceHours: typeof args.sinceHours === 'number' ? args.sinceHours : 0,
+          limit,
+          offset,
+          includeThumbnail,
+          thumbnailMaxWidth: clampInt(args.thumbnailMaxWidth, 320, 120, 640),
+        });
+
+        const rawItems: any[] = Array.isArray(data.items) ? data.items : [];
+        const imageBlocks: Array<{ type: 'image'; data: string; mimeType: string }> = [];
+        const cleanItems = rawItems.map((it) => {
+          const { thumbnailBase64, thumbnailMimeType, ...meta } = it;
+          if (typeof thumbnailBase64 === 'string' && thumbnailBase64.length > 0 && imageBlocks.length < 4) {
+            imageBlocks.push({
+              type: 'image',
+              data: thumbnailBase64,
+              mimeType: thumbnailMimeType || 'image/jpeg',
+            });
+          }
+          return meta;
+        });
+
+        const textPart = jsonText({ ...data, items: cleanItems }, !data.ok);
+        if (imageBlocks.length === 0) return textPart;
+        return {
+          content: [...textPart.content, ...imageBlocks],
+          isError: textPart.isError,
+        };
       },
     },
   ];

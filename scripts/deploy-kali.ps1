@@ -5,7 +5,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$env:ANDROID_ADB_SERVER_PORT = "5037"
+if (-not $env:ANDROID_ADB_SERVER_PORT) { $env:ANDROID_ADB_SERVER_PORT = "5037" }
 
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $AdbPath) {

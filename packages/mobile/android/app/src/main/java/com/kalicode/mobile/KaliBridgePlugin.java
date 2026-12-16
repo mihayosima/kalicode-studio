@@ -19,6 +19,9 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
+import com.kalicode.mobile.bridge.KaliBridgeHttpServer;
+import com.kalicode.mobile.bridge.RootBridgeHandlers;
+import com.kalicode.mobile.bridge.RootShellSession;
 
 import org.json.JSONObject;
 
@@ -40,6 +43,7 @@ import java.nio.charset.StandardCharsets;
 public class KaliBridgePlugin extends Plugin {
     private static final int SAMPLE_RATE = 16000;
     private static volatile KaliBridgePlugin activeInstance = null;
+    private static volatile JSObject pendingOpenSession = null;
 
     private volatile boolean isRecording = false;
     private volatile boolean isStreaming = false;
@@ -53,6 +57,7 @@ public class KaliBridgePlugin extends Plugin {
     public void load() {
         super.load();
         activeInstance = this;
+        KaliBridgeHttpServer.ensureStarted(getContext());
     }
 
     public static boolean dispatchHardwareBack() {
@@ -64,15 +69,43 @@ public class KaliBridgePlugin extends Plugin {
         return true;
     }
 
+    public static void dispatchOpenSession(String sessionId, String workspaceId) {
+        if (sessionId == null || sessionId.trim().isEmpty()) return;
+        JSObject ev = new JSObject();
+        ev.put("sessionId", sessionId.trim());
+        if (workspaceId != null && !workspaceId.trim().isEmpty()) {
+            ev.put("workspaceId", workspaceId.trim());
+        }
+        ev.put("timestamp", System.currentTimeMillis());
+        pendingOpenSession = ev;
+        KaliBridgePlugin inst = activeInstance;
+        if (inst != null) {
+            inst.notifyListeners("openSession", ev);
+        }
+    }
+
+    @PluginMethod
+    public void consumePendingOpenSession(PluginCall call) {
+        JSObject ev = pendingOpenSession;
+        pendingOpenSession = null;
+        if (ev != null) {
+            call.resolve(ev);
+        } else {
+            JSObject empty = new JSObject();
+            empty.put("sessionId", "");
+            call.resolve(empty);
+        }
+    }
+
     @PluginMethod
     public void minimizeApp(PluginCall call) {
         getActivity().runOnUiThread(() -> getActivity().moveTaskToBack(true));
         call.resolve();
     }
 
-    private boolean isDaemonHealthy() {
+    private boolean isEndpointHealthy(String urlStr) {
         try {
-            URL url = new URL("http://127.0.0.1:8787/api/health");
+            URL url = new URL(urlStr);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setConnectTimeout(1000);
             conn.setReadTimeout(1000);
@@ -85,9 +118,32 @@ public class KaliBridgePlugin extends Plugin {
         }
     }
 
+    private boolean isDaemonHealthy() {
+        return isEndpointHealthy("http://127.0.0.1:8787/api/health");
+    }
+
+    @PluginMethod
+    public void ensureAndroidBridge(PluginCall call) {
+        new Thread(() -> {
+            KaliBridgeHttpServer.ensureStarted(getContext());
+            boolean rootOk = RootShellSession.getInstance().isRootAvailable();
+            if (rootOk) {
+                try {
+                    RootBridgeHandlers.handleBootstrap();
+                } catch (Exception ignored) {
+                }
+            }
+            JSObject ret = new JSObject();
+            ret.put("ok", KaliBridgeHttpServer.isRunning());
+            ret.put("rootAvailable", rootOk);
+            call.resolve(ret);
+        }).start();
+    }
+
     @PluginMethod
     public void ensureDaemonRunning(PluginCall call) {
         new Thread(() -> {
+            KaliBridgeHttpServer.ensureStarted(getContext());
             JSObject ret = new JSObject();
             if (isDaemonHealthy()) {
                 ret.put("started", true);
@@ -97,11 +153,20 @@ public class KaliBridgePlugin extends Plugin {
             }
             try {
                 String cmd = "chroot /data/local/nhsystem/kali-arm64 /usr/bin/env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /opt/kalicode/start.sh";
-                Process proc = new ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start();
+                // Use Magisk --mount-master (-mm) so chroot sees NetHunter's global /dev/pts & /proc mounts
+                Process proc = new ProcessBuilder("su", "-mm", "-c", cmd).redirectErrorStream(true).start();
+                StringBuilder out = new StringBuilder();
+                try (InputStream is = proc.getInputStream()) {
+                    byte[] buf = new byte[512];
+                    int n;
+                    while ((n = is.read(buf)) > 0 && out.length() < 2000) {
+                        out.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                    }
+                }
                 proc.waitFor();
                 boolean ok = isDaemonHealthy();
                 ret.put("started", ok);
-                ret.put("message", ok ? "booted via su" : "su finished but daemon not healthy");
+                ret.put("message", ok ? "booted via su -mm" : ("daemon not healthy: " + out.toString().trim()));
                 call.resolve(ret);
             } catch (Exception e) {
                 ret.put("started", false);

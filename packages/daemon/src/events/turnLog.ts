@@ -86,6 +86,7 @@ export class TurnLogStore {
 
   createSession(params: {
     workspaceId: string;
+    kind?: 'chat' | 'code';
     runtimeId: string;
     modelProfileId: string;
     effortLevel?: EffortLevel;
@@ -96,6 +97,7 @@ export class TurnLogStore {
     const record: SessionRecord = {
       id: 'sess_' + crypto.randomBytes(6).toString('hex'),
       workspaceId: params.workspaceId,
+      kind: params.kind,
       title: params.title?.trim() || '新对话',
       runtimeId: params.runtimeId,
       modelProfileId: params.modelProfileId,
@@ -122,7 +124,10 @@ export class TurnLogStore {
   listSessions(workspaceId?: string): SessionRecord[] {
     const all = Array.from(this.sessions.values());
     const filtered = workspaceId ? all.filter((s) => s.workspaceId === workspaceId) : all;
-    return filtered.sort((a, b) => b.updatedAt - a.updatedAt);
+    return filtered.sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      return b.updatedAt - a.updatedAt;
+    });
   }
 
   updateSession(
@@ -131,6 +136,8 @@ export class TurnLogStore {
       Pick<
         SessionRecord,
         | 'title'
+        | 'kind'
+        | 'pinned'
         | 'claudeSessionId'
         | 'modelProfileId'
         | 'effortLevel'

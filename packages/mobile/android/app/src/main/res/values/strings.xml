@@ -4,4 +4,5 @@
     <string name="title_activity_main">KaliCode</string>
     <string name="package_name">com.kalicode.mobile</string>
     <string name="custom_url_scheme">com.kalicode.mobile</string>
+    <string name="kali_accessibility_desc">KaliCode Android MCP 无障碍桥接服务，用于读取屏幕节点树、执行点击滑动与中文文本输入</string>
 </resources>

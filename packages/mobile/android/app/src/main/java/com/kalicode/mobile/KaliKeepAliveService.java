@@ -17,6 +17,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
+import com.kalicode.mobile.bridge.KaliBridgeHttpServer;
+
 public class KaliKeepAliveService extends Service {
     public static final String CHANNEL_ID = "kalicode_keepalive";
     public static final String ACTION_STOP_ALL = "com.kalicode.mobile.ACTION_STOP_ALL";
@@ -61,6 +63,7 @@ public class KaliKeepAliveService extends Service {
                 .build();
 
         startForeground(NOTIFICATION_ID, notification);
+        KaliBridgeHttpServer.ensureStarted(getApplicationContext());
         return START_STICKY;
     }
 

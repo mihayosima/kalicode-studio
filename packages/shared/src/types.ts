@@ -12,6 +12,17 @@ export type BackgroundPolicy = 'power-save' | 'kill-on-close' | 'keep-running';
 
 export type VoicePostProcessMode = 'clean-fluent' | 'prompt-refine' | 'raw';
 
+export type AsrProviderId = 'deepseek-cloud' | 'local-sensevoice';
+
+export interface VoicePostProcessRouteConfig {
+  provider: 'inherit' | 'custom';
+  baseUrl?: string;
+  model?: string;
+  apiKey?: string;
+  hasApiKey?: boolean;
+  disableThinking?: boolean;
+}
+
 export type ModalityKind = 'text' | 'image' | 'audio' | 'video' | 'document' | 'log';
 
 export interface ModelCapabilities {
@@ -79,7 +90,7 @@ export interface WorkspaceRecord {
   id: string;
   name: string;
   path: string;
-  kind: 'code' | 'readonly-media';
+  kind: 'code' | 'quick-chat' | 'readonly-media';
   pinned: boolean;
   lastOpenedAt: number;
   defaultRuntime: string;
@@ -97,8 +108,10 @@ export type SessionStatus = 'idle' | 'running' | 'interrupted' | 'error';
 export interface SessionRecord {
   id: string;
   workspaceId: string;
+  kind?: 'chat' | 'code';
   claudeSessionId?: string;
   title: string;
+  pinned?: boolean;
   runtimeId: string;
   modelProfileId: string;
   effortLevel?: EffortLevel;
@@ -140,15 +153,48 @@ export interface AndroidMcpConfig {
   tier3UiControl: boolean;
 }
 
+export interface AndroidMcpBridgeHealth {
+  ok: boolean;
+  role?: string;
+  rootAvailable?: boolean;
+  accessibilityConnected?: boolean;
+  notificationConnected?: boolean;
+  foregroundPackage?: string;
+  model?: string;
+  androidVersion?: string;
+  romVersion?: string;
+  screenWidth?: number;
+  screenHeight?: number;
+  uptimeMs?: number;
+  error?: string;
+}
+
+export interface AndroidMcpStatus {
+  config: AndroidMcpConfig;
+  mcpServerReady: boolean;
+  mcpServerPath?: string;
+  bridge: AndroidMcpBridgeHealth;
+}
+
 export interface MediaAttachment {
   id: string;
   kind: Exclude<ModalityKind, 'text'>;
   name: string;
   mime: string;
   path?: string;
+  url?: string;
   base64Data?: string;
   textContent?: string;
   meta?: Record<string, unknown>;
+}
+
+export interface PendingPermissionRequest {
+  requestId: string;
+  sessionId: string;
+  toolName: string;
+  input: Record<string, unknown>;
+  description?: string;
+  createdAt: number;
 }
 
 export interface ContextAttachment {
@@ -165,6 +211,7 @@ export interface ContextAttachment {
 export interface ClientPreferences {
   glossary: Array<{ from: string; to: string }>;
   calibrationMode: 'faithful' | 'prompt-enhance';
+  asrProvider: AsrProviderId;
   voicePostProcessMode: VoicePostProcessMode;
   voiceAutoSend: boolean;
   hapticsEnabled: boolean;
@@ -262,9 +309,12 @@ export interface HostInfo {
   arch: string;
   nodeVersion: string;
   backgroundPolicy: BackgroundPolicy;
+  defaultPermissionMode: ExecutionMode;
   idleSessionTtlMs: number;
   maxWarmGlobal: number;
   androidMcp: AndroidMcpConfig;
+  voicePostProcess?: Omit<VoicePostProcessRouteConfig, 'apiKey'> & { hasApiKey: boolean };
+  asrIdleTtlSec?: number;
   runtimes: Array<{ id: string; name: string; supportedModes: ExecutionMode[] }>;
   asrProviders: Array<{ id: string; name: string; ready: boolean; mode: 'local-worker' | 'cloud' }>;
   debugProxyPort?: number;
@@ -285,6 +335,9 @@ export type WsClientMessage =
 export type WsServerMessage =
   | { type: 'replay_batch'; sessionId: string; events: TurnEvent[]; session: SessionRecord }
   | { type: 'turn_event'; event: TurnEvent }
+  | { type: 'stream_delta'; sessionId: string; kind: 'text' | 'thinking'; delta: string }
+  | { type: 'permission_request'; request: PendingPermissionRequest }
+  | { type: 'permission_resolved'; sessionId: string; requestId: string; behavior: 'allow' | 'deny' }
   | { type: 'session_updated'; session: SessionRecord }
   | { type: 'workspace_updated'; workspace: WorkspaceRecord }
   | { type: 'targets_updated'; targets: DetectedTarget[] }
@@ -297,3 +350,16 @@ export type WsServerMessage =
   | { type: 'pty_exit'; ptyId: string; code: number | null }
   | { type: 'pong' }
   | { type: 'error'; message: string };
+
+export interface FilePreviewResult {
+  ok: true;
+  path: string;
+  displayPath: string;
+  name: string;
+  workspaceRelativePath?: string;
+  kind: 'text' | 'markdown' | 'image' | 'binary';
+  mimeType: string;
+  size: number;
+  content: string;
+  truncated?: boolean;
+}

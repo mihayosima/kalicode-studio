@@ -132,10 +132,10 @@ export function createTier3Tools(): AndroidCapabilityTool[] {
                 const key = String(args.key ?? '').trim().toLowerCase();
                 if (['notifications', 'quick_settings', 'power_dialog', 'lock'].includes(key)) {
                     const res = await callChannelA('POST', '/ui/keyevent', { key });
-                    return jsonText(res);
+                    return jsonText(res, !res.ok);
                 }
                 const res = await callChannelB('POST', '/ui/keyevent', { key });
-                return jsonText(res);
+                return jsonText(res, !res.ok);
             },
         },
         {
@@ -180,7 +180,7 @@ export function createTier3Tools(): AndroidCapabilityTool[] {
             },
             async execute(args: Record<string, any>) {
                 const data = await callChannelB('POST', '/system/settings', args);
-                return jsonText(data);
+                return jsonText(data, !data.ok);
             },
         },
         {
@@ -200,7 +200,7 @@ export function createTier3Tools(): AndroidCapabilityTool[] {
             },
             async execute(args: Record<string, any>) {
                 const data = await callChannelB('POST', '/media/control', args);
-                return jsonText(data);
+                return jsonText(data, !data.ok);
             },
         },
         {
@@ -219,6 +219,76 @@ export function createTier3Tools(): AndroidCapabilityTool[] {
             },
             async execute(args: Record<string, any>) {
                 const data = await callChannelA('POST', '/notifications/action', args);
+                return jsonText(data, !data.ok);
+            },
+        },
+        {
+            name: 'android_screen_power',
+            tier: 'tier3-ui-control',
+            description: 'Inspect or control phone screen power and lock state: status, wake, sleep, unlock (dismiss keyguard / optional PIN on dev device), stay_on, stay_off.',
+            inputSchema: {
+                type: 'object',
+                required: ['action'],
+                properties: {
+                    action: {
+                        type: 'string',
+                        enum: ['status', 'wake', 'sleep', 'unlock', 'stay_on', 'stay_off'],
+                        description: 'Screen power action.',
+                    },
+                    pin: {
+                        type: 'string',
+                        description: 'Optional numeric/alphanumeric PIN if the device lockscreen requires one when action=unlock.',
+                    },
+                },
+            },
+            async execute(args: Record<string, any>) {
+                const data = await callChannelB('POST', '/screen/power', args, 15_000);
+                return jsonText(data, !data.ok);
+            },
+        },
+        {
+            name: 'android_ui_scroll_find',
+            tier: 'tier3-ui-control',
+            description: 'Automatically scroll a list/page in scrollDirection (down/up/left/right) until a UI node matching text or resourceId appears (stops early if list end is reached), with optional immediate tap.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    text: { type: 'string', description: 'Visible text or content-desc substring to search for.' },
+                    resourceId: { type: 'string', description: 'View resourceId substring to search for.' },
+                    scrollDirection: {
+                        type: 'string',
+                        enum: ['down', 'up', 'left', 'right'],
+                        description: 'Semantic scroll direction: down reveals lower items, up reveals upper items (default down).',
+                    },
+                    maxSwipes: { type: 'number', description: 'Maximum scroll swipes before giving up (default 8, max 20).' },
+                    tap: { type: 'boolean', description: 'Immediately tap the matched element when found (default false).' },
+                    durationMs: { type: 'number', description: 'Swipe duration in ms (default 360).' },
+                    settleMs: { type: 'number', description: 'Wait ms after each swipe for UI to settle (default 420).' },
+                },
+            },
+            async execute(args: Record<string, any>) {
+                const maxSwipes = typeof args.maxSwipes === 'number' ? Math.max(1, Math.min(20, args.maxSwipes)) : 8;
+                const data = await callChannelA('POST', '/ui/scroll-find', args, maxSwipes * 2500 + 10_000);
+                return jsonText(data, !data.ok);
+            },
+        },
+        {
+            name: 'android_shell_exec',
+            tier: 'tier3-ui-control',
+            description: 'Execute a command directly on the Android host OS (outside Kali chroot) via the persistent bridge shell. Useful for dumpsys, pm, am, ip/network diagnostics, and system inspection.',
+            inputSchema: {
+                type: 'object',
+                required: ['command'],
+                properties: {
+                    command: { type: 'string', description: 'Shell command to execute on the Android host.' },
+                    asRoot: { type: 'boolean', description: 'Execute with root privileges (default true on dev device).' },
+                    timeoutMs: { type: 'number', description: 'Command timeout in ms (default 10000, max 60000).' },
+                    maxOutputChars: { type: 'number', description: 'Max output characters returned (default 12000, max 32000).' },
+                },
+            },
+            async execute(args: Record<string, any>) {
+                const timeoutMs = typeof args.timeoutMs === 'number' ? Math.max(1000, Math.min(60_000, args.timeoutMs)) : 10_000;
+                const data = await callChannelB('POST', '/shell/exec', args, timeoutMs + 5000);
                 return jsonText(data, !data.ok);
             },
         },

@@ -46,6 +46,7 @@ export function WorkspaceRunView({
   previewTerminalOutput,
 }: WorkspaceRunViewProps) {
   const [ptyId, setPtyId] = useState<string | null>(null);
+  const ptyIdRef = useRef<string | null>(null);
   const [output, setOutput] = useState(previewTerminalOutput ?? '');
   const [cmdInput, setCmdInput] = useState('');
   const preRef = useRef<HTMLPreElement>(null);
@@ -56,14 +57,26 @@ export function WorkspaceRunView({
       return;
     }
     setOutput('');
+    ptyIdRef.current = null;
+    setPtyId(null);
     const unsub = client.onMessage((msg) => {
-      if (msg.type === 'pty_opened' && msg.workspaceId === workspace.id) setPtyId(msg.ptyId);
-      else if (msg.type === 'pty_data') setOutput((prev) => (prev + msg.data).slice(-14000));
-      else if (msg.type === 'pty_exit') setPtyId(null);
+      if (msg.type === 'pty_opened' && msg.workspaceId === workspace.id) {
+        ptyIdRef.current = msg.ptyId;
+        setPtyId(msg.ptyId);
+      } else if (msg.type === 'pty_data' && msg.ptyId === ptyIdRef.current) {
+        setOutput((prev) => (prev + msg.data).slice(-14000));
+      } else if (msg.type === 'pty_exit' && msg.ptyId === ptyIdRef.current) {
+        ptyIdRef.current = null;
+        setPtyId(null);
+      }
     });
     client.sendWs({ type: 'pty_open', workspaceId: workspace.id, cols: 80, rows: 24 });
     return () => {
       unsub();
+      if (ptyIdRef.current) {
+        client.sendWs({ type: 'pty_close', ptyId: ptyIdRef.current });
+        ptyIdRef.current = null;
+      }
     };
   }, [workspace.id, previewTerminalOutput]);
 

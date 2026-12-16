@@ -1,10 +1,23 @@
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import readline from 'node:readline';
-import type { EffortLevel, ExecutionMode, RuntimeProcessInfo, SlashCommandInfo } from '@kalicode/shared';
+import type {
+  EffortLevel,
+  ExecutionMode,
+  PendingPermissionRequest,
+  RuntimeProcessInfo,
+  SlashCommandInfo,
+} from '@kalicode/shared';
 import type { ConfigStore } from '../config/store.js';
 import type { TurnLogStore } from '../events/turnLog.js';
-import type { AgentRuntime, TurnExecutionRequest } from './types.js';
+import type {
+  AgentRuntime,
+  PermissionResolvedEvent,
+  StreamDeltaEvent,
+  TurnExecutionRequest,
+} from './types.js';
 
 interface WarmProcess {
   sessionId: string;
@@ -13,10 +26,12 @@ interface WarmProcess {
   permissionMode: ExecutionMode;
   modelProfileId: string;
   effortLevel?: EffortLevel;
+  mcpSignature: string;
   proc: ChildProcessWithoutNullStreams;
   startedAt: number;
   lastActiveAt: number;
   busy: boolean;
+  turnUsedPhoneControl: boolean;
   idleTimer?: NodeJS.Timeout;
   activeTurnResolve?: () => void;
   activeTurnReject?: (err: Error) => void;
@@ -50,6 +65,11 @@ export class ClaudeCodeRuntime implements AgentRuntime {
   private discoveredSlashCommands: SlashCommandInfo[] = [];
   private processListeners = new Set<(procs: RuntimeProcessInfo[]) => void>();
   private slashListeners = new Set<(cmds: SlashCommandInfo[]) => void>();
+  private streamDeltaListeners = new Set<(ev: StreamDeltaEvent) => void>();
+  private permissionRequestListeners = new Set<(req: PendingPermissionRequest) => void>();
+  private permissionResolvedListeners = new Set<(ev: PermissionResolvedEvent) => void>();
+  private pendingPermissions = new Map<string, PendingPermissionRequest>();
+  private alwaysAllowedTools = new Map<string, Set<string>>();
   private clientForeground = true;
 
   constructor(
@@ -73,6 +93,80 @@ export class ClaudeCodeRuntime implements AgentRuntime {
   onSlashCommandsChanged(cb: (cmds: SlashCommandInfo[]) => void): () => void {
     this.slashListeners.add(cb);
     return () => this.slashListeners.delete(cb);
+  }
+
+  onStreamDelta(cb: (ev: StreamDeltaEvent) => void): () => void {
+    this.streamDeltaListeners.add(cb);
+    return () => this.streamDeltaListeners.delete(cb);
+  }
+
+  onPermissionRequest(cb: (req: PendingPermissionRequest) => void): () => void {
+    this.permissionRequestListeners.add(cb);
+    return () => this.permissionRequestListeners.delete(cb);
+  }
+
+  onPermissionResolved(cb: (ev: PermissionResolvedEvent) => void): () => void {
+    this.permissionResolvedListeners.add(cb);
+    return () => this.permissionResolvedListeners.delete(cb);
+  }
+
+  listPendingPermissions(sessionId?: string): PendingPermissionRequest[] {
+    const all = Array.from(this.pendingPermissions.values());
+    return sessionId ? all.filter((p) => p.sessionId === sessionId) : all;
+  }
+
+  respondPermission(
+    sessionId: string,
+    requestId: string,
+    behavior: 'allow' | 'deny',
+    opts?: { alwaysAllowTool?: boolean; message?: string }
+  ): boolean {
+    const pending = this.pendingPermissions.get(requestId);
+    if (!pending || pending.sessionId !== sessionId) return false;
+    const warm = this.warmProcesses.get(sessionId);
+    if (!warm || warm.proc.exitCode !== null) {
+      this.pendingPermissions.delete(requestId);
+      return false;
+    }
+
+    if (behavior === 'allow' && opts?.alwaysAllowTool) {
+      const set = this.alwaysAllowedTools.get(sessionId) ?? new Set<string>();
+      set.add(pending.toolName);
+      this.alwaysAllowedTools.set(sessionId, set);
+    }
+
+    const frame = {
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: requestId,
+        response:
+          behavior === 'allow'
+            ? { behavior: 'allow', updatedInput: pending.input }
+            : { behavior: 'deny', message: opts?.message || '用户拒绝了此操作' },
+      },
+    };
+    try {
+      warm.proc.stdin.write(JSON.stringify(frame) + '\n');
+    } catch {
+      return false;
+    }
+    this.pendingPermissions.delete(requestId);
+    for (const cb of this.permissionResolvedListeners) {
+      cb({ sessionId, requestId, behavior });
+    }
+    return true;
+  }
+
+  private clearSessionPendingPermissions(sessionId: string): void {
+    for (const [reqId, p] of Array.from(this.pendingPermissions.entries())) {
+      if (p.sessionId === sessionId) {
+        this.pendingPermissions.delete(reqId);
+        for (const cb of this.permissionResolvedListeners) {
+          cb({ sessionId, requestId: reqId, behavior: 'deny' });
+        }
+      }
+    }
   }
 
   private emitProcesses(): void {
@@ -260,24 +354,29 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     const current = this.turnLog.getSession(sessionId);
     if (!current) throw new Error(`会话不存在：${sessionId}`);
 
-    if (current.title === '新对话' && req.prompt.trim()) {
-      const shortTitle = req.prompt.trim().replace(/\s+/g, ' ').slice(0, 28);
+    const displayText = (req.displayPrompt ?? req.prompt).trim();
+    if (current.title === '新对话' && (displayText || req.attachments?.length)) {
+      const fallbackTitle = req.attachments?.length ? `[图片/附件] ${req.attachments[0].name}` : '新对话';
+      const shortTitle = (displayText || fallbackTitle).replace(/\s+/g, ' ').slice(0, 28);
       this.turnLog.updateSession(sessionId, { title: shortTitle });
     }
 
     this.turnLog.appendEvent(sessionId, 'turn_start', {
-      prompt: req.prompt,
+      prompt: displayText,
+      ...(req.attachments?.length ? { attachments: req.attachments } : {}),
       modelProfileId: req.modelProfile.id,
       permissionMode: req.permissionMode,
     });
 
+    const currentMcpSig = this.getAndroidMcpSignature();
     let warm = this.warmProcesses.get(sessionId);
     if (
       warm &&
       (warm.proc.exitCode !== null ||
         warm.permissionMode !== req.permissionMode ||
         warm.modelProfileId !== req.modelProfile.id ||
-        warm.effortLevel !== req.effortLevel)
+        warm.effortLevel !== req.effortLevel ||
+        warm.mcpSignature !== currentMcpSig)
     ) {
       this.closeSessionProcess(sessionId);
       warm = undefined;
@@ -294,6 +393,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       warm.idleTimer = undefined;
     }
     warm.busy = true;
+    warm.turnUsedPhoneControl = false;
     warm.lastActiveAt = Date.now();
     this.emitProcesses();
 
@@ -310,9 +410,26 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       warm!.activeTurnResolve = resolve;
       warm!.activeTurnReject = reject;
 
+      let messageContent: unknown = req.prompt;
+      if (req.imageBlocks && req.imageBlocks.length > 0) {
+        const blocks: Array<Record<string, unknown>> = req.imageBlocks.map((img) => ({
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: img.mediaType,
+            data: img.base64,
+          },
+        }));
+        blocks.push({
+          type: 'text',
+          text: req.prompt || '请查看我发送的图片并回复。',
+        });
+        messageContent = blocks;
+      }
+
       const userFrame = JSON.stringify({
         type: 'user',
-        message: { role: 'user', content: req.prompt },
+        message: { role: 'user', content: messageContent },
       });
 
       try {
@@ -332,6 +449,46 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     if (this.warmProcesses.get(sessionId) === warm) this.scheduleIdleSleep(warm);
   }
 
+  private getAndroidMcpSignature(): string {
+    const m = this.store.get().androidMcp;
+    return `${m.enabled ? 1 : 0}:${m.tier1Readonly ? 1 : 0}:${m.tier2AppLink ? 1 : 0}:${m.tier3UiControl ? 1 : 0}`;
+  }
+
+  private resolveAndroidMcpServerPath(): string | null {
+    const thisDir = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path.resolve(thisDir, '../../../android-mcp/dist/server.js'),
+      '/opt/kalicode/android-mcp/dist/server.js',
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return null;
+  }
+
+  private ensureAndroidMcpConfigFile(): string | null {
+    const cfg = this.store.get();
+    if (!cfg.androidMcp?.enabled) return null;
+    const serverPath = this.resolveAndroidMcpServerPath();
+    if (!serverPath) return null;
+
+    const mcpConfigPath = path.join(this.store.dataDir, 'mcp-servers.json');
+    const payload = {
+      mcpServers: {
+        'kalicode-android': {
+          command: process.execPath || 'node',
+          args: [serverPath],
+        },
+      },
+    };
+    try {
+      fs.writeFileSync(mcpConfigPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+      return mcpConfigPath;
+    } catch {
+      return null;
+    }
+  }
+
   private spawnBidirectionalProcess(req: TurnExecutionRequest): WarmProcess {
     const session = this.turnLog.getSession(req.session.id)!;
     const args: string[] = [
@@ -340,10 +497,15 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       'stream-json',
       '--output-format',
       'stream-json',
+      '--include-partial-messages',
       '--verbose',
       '--permission-mode',
       req.permissionMode,
     ];
+
+    if (req.permissionMode !== 'bypassPermissions' && req.permissionMode !== 'dontAsk') {
+      args.push('--permission-prompt-tool', 'stdio');
+    }
 
     if (req.modelProfile.model) {
       args.push('--model', req.modelProfile.model);
@@ -357,12 +519,29 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       args.push('--resume', session.claudeSessionId);
     }
 
+    const mcpConfigPath = this.ensureAndroidMcpConfigFile();
+    if (mcpConfigPath) {
+      args.push('--mcp-config', mcpConfigPath);
+      args.push(
+        '--append-system-prompt',
+        [
+          'Runtime environment: You are running inside Kali NetHunter chroot on an Android phone (OnePlus 7 Pro, Android 10) controlled via KaliCode Studio.',
+          'There is no Linux X11/Wayland desktop; the phone screen IS the device GUI.',
+          'To inspect or control the phone, use the Android MCP tools directly: android_ui_observe, android_screen_capture, android_ui_tap, android_ui_input, android_ui_swipe, android_ui_scroll_find, android_screen_power, android_app_launch, android_intent_send, android_location_get, android_photos_query, android_shell_exec.',
+          'For speech/alerts use android_toast_or_tts or android_notify_send; for frontend JS errors use android_web_console_errors; for local audio transcription use android_audio_transcribe.',
+          'After operating other phone apps, KaliCode Studio will automatically bring the user back to this conversation session when your turn finishes; you may also call android_return_to_session explicitly if you need to return mid-turn.',
+        ].join(' ')
+      );
+    }
+
     const claudeSettingsEnv = this.store.getClaudeSettingsEnv();
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...claudeSettingsEnv,
       ...(this.store.get().customEnv ?? {}),
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      KALICODE_SESSION_ID: req.session.id,
+      KALICODE_WORKSPACE_ID: req.workspace.id,
     };
 
     if (req.modelProfile.baseUrl) {
@@ -397,10 +576,12 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       permissionMode: req.permissionMode,
       modelProfileId: req.modelProfile.id,
       effortLevel: req.effortLevel,
+      mcpSignature: this.getAndroidMcpSignature(),
       proc,
       startedAt: now,
       lastActiveAt: now,
       busy: false,
+      turnUsedPhoneControl: false,
     };
 
     const rl = readline.createInterface({ input: proc.stdout });
@@ -423,6 +604,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 
     proc.on('close', (code, signal) => {
       if (warm.idleTimer) clearTimeout(warm.idleTimer);
+      this.clearSessionPendingPermissions(warm.sessionId);
       if (this.warmProcesses.get(warm.sessionId) === warm) {
         this.warmProcesses.delete(warm.sessionId);
       }
@@ -501,6 +683,67 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     }
 
     const type = frame.type;
+    if (type === 'stream_event') {
+      const ev = frame.event as Record<string, unknown> | undefined;
+      if (ev?.type === 'content_block_delta') {
+        const delta = ev.delta as Record<string, unknown> | undefined;
+        if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
+          for (const cb of this.streamDeltaListeners) {
+            cb({ sessionId: sid, kind: 'text', delta: delta.text });
+          }
+        } else if (delta?.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
+          for (const cb of this.streamDeltaListeners) {
+            cb({ sessionId: sid, kind: 'thinking', delta: delta.thinking });
+          }
+        }
+      }
+      return;
+    }
+
+    if (type === 'control_request') {
+      const requestId = typeof frame.request_id === 'string' ? frame.request_id : '';
+      const reqObj = (frame.request && typeof frame.request === 'object' ? frame.request : {}) as Record<string, unknown>;
+      if (requestId && reqObj.subtype === 'can_use_tool') {
+        const toolName = String(reqObj.tool_name ?? 'Tool');
+        const input = (reqObj.input && typeof reqObj.input === 'object' ? reqObj.input : {}) as Record<string, unknown>;
+        const description =
+          typeof reqObj.decision_reason === 'string'
+            ? reqObj.decision_reason
+            : typeof reqObj.blocked_path === 'string'
+            ? `访问路径：${reqObj.blocked_path}`
+            : undefined;
+
+        if (this.alwaysAllowedTools.get(sid)?.has(toolName)) {
+          const autoFrame = {
+            type: 'control_response',
+            response: {
+              subtype: 'success',
+              request_id: requestId,
+              response: { behavior: 'allow', updatedInput: input },
+            },
+          };
+          try {
+            warm.proc.stdin.write(JSON.stringify(autoFrame) + '\n');
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
+        const pending: PendingPermissionRequest = {
+          requestId,
+          sessionId: sid,
+          toolName,
+          input,
+          description,
+          createdAt: Date.now(),
+        };
+        this.pendingPermissions.set(requestId, pending);
+        for (const cb of this.permissionRequestListeners) cb(pending);
+      }
+      return;
+    }
+
     if (type === 'system' && frame.subtype === 'init') {
       // Dynamically discover CLI native slash commands
       if (Array.isArray(frame.slash_commands)) {
@@ -537,6 +780,10 @@ export class ClaudeCodeRuntime implements AgentRuntime {
         if (block.type === 'thinking' && typeof block.thinking === 'string') {
           this.turnLog.appendEvent(sid, 'thinking', { text: block.thinking });
         } else if (block.type === 'tool_use') {
+          const toolName = typeof block.name === 'string' ? block.name : '';
+          if (this.isPhoneControlTool(toolName)) {
+            warm.turnUsedPhoneControl = true;
+          }
           this.turnLog.appendEvent(sid, 'tool_use', {
             id: block.id,
             name: block.name,
@@ -584,11 +831,54 @@ export class ClaudeCodeRuntime implements AgentRuntime {
           warmProcessAlive: warm.proc.exitCode === null,
         });
       }
+      const shouldReturn = warm.turnUsedPhoneControl;
+      warm.turnUsedPhoneControl = false;
       this.settleActiveTurn(warm);
+      if (shouldReturn && this.store.get().androidMcp?.enabled) {
+        void this.returnToSessionAfterPhoneOp(warm.sessionId, warm.workspaceId);
+      }
+    }
+  }
+
+  private isPhoneControlTool(toolName: string): boolean {
+    if (!toolName) return false;
+    const normalized = toolName.replace(/^mcp__.+?__/, '');
+    return (
+      normalized === 'android_app_launch' ||
+      normalized === 'android_intent_send' ||
+      normalized === 'android_share_content' ||
+      normalized === 'android_draft_message' ||
+      normalized === 'android_alarm_timer_set' ||
+      normalized === 'android_apk_install' ||
+      normalized === 'android_ui_tap' ||
+      normalized === 'android_ui_input' ||
+      normalized === 'android_ui_swipe' ||
+      normalized === 'android_ui_scroll_find' ||
+      normalized === 'android_ui_keyevent' ||
+      normalized === 'android_ui_wait_for' ||
+      normalized === 'android_notification_action' ||
+      normalized === 'android_screen_power'
+    );
+  }
+
+  private async returnToSessionAfterPhoneOp(sessionId: string, workspaceId: string): Promise<void> {
+    try {
+      const token = this.store.get().token;
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      await fetch('http://127.0.0.1:8790/app/return-session', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ sessionId, workspaceId }),
+        signal: AbortSignal.timeout(3500),
+      });
+    } catch {
+      // Ignore bridge return errors (e.g. non-Android host or bridge offline)
     }
   }
 
   abortSession(sessionId: string): boolean {
+    this.clearSessionPendingPermissions(sessionId);
     const warm = this.warmProcesses.get(sessionId);
     if (!warm || warm.proc.exitCode !== null) return false;
     try {

@@ -1,12 +1,19 @@
 import type {
   EffortLevel,
   ExecutionMode,
+  MediaAttachment,
   ModelProfile,
+  PendingPermissionRequest,
   RuntimeProcessInfo,
   SessionRecord,
   SlashCommandInfo,
   WorkspaceRecord,
 } from '@kalicode/shared';
+
+export interface MultimodalImageBlock {
+  mediaType: string;
+  base64: string;
+}
 
 export interface TurnExecutionRequest {
   session: SessionRecord;
@@ -15,6 +22,21 @@ export interface TurnExecutionRequest {
   effortLevel?: EffortLevel;
   permissionMode: ExecutionMode;
   prompt: string;
+  displayPrompt?: string;
+  attachments?: MediaAttachment[];
+  imageBlocks?: MultimodalImageBlock[];
+}
+
+export interface StreamDeltaEvent {
+  sessionId: string;
+  kind: 'text' | 'thinking';
+  delta: string;
+}
+
+export interface PermissionResolvedEvent {
+  sessionId: string;
+  requestId: string;
+  behavior: 'allow' | 'deny';
 }
 
 export interface AgentRuntime {
@@ -30,8 +52,18 @@ export interface AgentRuntime {
   killProcessById(idOrPid: string): boolean;
   killAll(): number;
   sleepAllIdle(): number;
+  listPendingPermissions(sessionId?: string): PendingPermissionRequest[];
+  respondPermission(
+    sessionId: string,
+    requestId: string,
+    behavior: 'allow' | 'deny',
+    opts?: { alwaysAllowTool?: boolean; message?: string }
+  ): boolean;
   onProcessesChanged(cb: (procs: RuntimeProcessInfo[]) => void): () => void;
   onSlashCommandsChanged(cb: (cmds: SlashCommandInfo[]) => void): () => void;
+  onStreamDelta(cb: (ev: StreamDeltaEvent) => void): () => void;
+  onPermissionRequest(cb: (req: PendingPermissionRequest) => void): () => void;
+  onPermissionResolved(cb: (ev: PermissionResolvedEvent) => void): () => void;
   shutdownAll(): void;
 }
 

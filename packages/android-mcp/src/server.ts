@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 /**
  * KaliCode Android Bridge MCP Server
- * Standard MCP JSON-RPC 2.0 over stdio backed by the local dual-channel bridge:
- *   - Channel A (:8790): KaliCode Android App Native Bridge
- *   - Channel B (:8791): Android Host Root Daemon (app_process)
+ * Standard MCP JSON-RPC 2.0 over stdio backed by the unified in-app Android Bridge (:8790).
  */
 import readline from 'node:readline';
 import type { AndroidMcpConfig } from '@kalicode/shared';
@@ -59,7 +57,7 @@ rl.on('line', async (line) => {
       result: {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'kalicode-android-mcp', version: '0.2.0' },
+        serverInfo: { name: 'kalicode-android-mcp', version: '0.3.0' },
       },
     });
     return;

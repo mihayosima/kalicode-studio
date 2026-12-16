@@ -223,7 +223,7 @@ export function createTier2Tools(): AndroidCapabilityTool[] {
             },
             async execute(args: Record<string, any>) {
                 const data = await callChannelB('POST', '/apk/install', args, 90_000);
-                return jsonText(data);
+                return jsonText(data, !data.ok);
             },
         },
         {
@@ -245,7 +245,64 @@ export function createTier2Tools(): AndroidCapabilityTool[] {
             },
             async execute(args: Record<string, any>) {
                 const data = await callChannelB('POST', '/apps/manage', args);
-                return jsonText(data);
+                return jsonText(data, !data.ok);
+            },
+        },
+        {
+            name: 'android_intent_send',
+            tier: 'tier2-app-link',
+            description: 'Send a custom Android Intent (start activity, broadcast, or service) with action, URI/deep-link, component, packageName, MIME type, flags, and typed extras.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    mode: {
+                        type: 'string',
+                        enum: ['activity', 'broadcast', 'service'],
+                        description: 'Intent dispatch mode (default activity).',
+                    },
+                    action: { type: 'string', description: 'Android Intent action (e.g. android.intent.action.VIEW, android.settings.WIFI_SETTINGS).' },
+                    uri: { type: 'string', description: 'Data URI / DeepLink (e.g. amapuri://..., weixin://..., https://...).' },
+                    mimeType: { type: 'string', description: 'Optional MIME type (-t).' },
+                    packageName: { type: 'string', description: 'Optional target package name (-p).' },
+                    component: { type: 'string', description: 'Optional explicit component (-n, e.g. com.android.settings/.Settings).' },
+                    category: { type: 'string', description: 'Optional Intent category (-c).' },
+                    flags: { type: 'number', description: 'Optional integer Intent flags (-f).' },
+                    extras: {
+                        type: 'object',
+                        description: 'Optional key-value extras map (string/number/boolean values).',
+                    },
+                },
+            },
+            async execute(args: Record<string, any>) {
+                const data = await callChannelB('POST', '/intent/send', args, 15_000);
+                return jsonText(data, !data.ok);
+            },
+        },
+        {
+            name: 'android_return_to_session',
+            tier: 'tier2-app-link',
+            description: 'Bring KaliCode Studio back to the foreground and open the active conversation session after operating other Android apps.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    sessionId: { type: 'string', description: 'Optional target sessionId (defaults to current session).' },
+                    workspaceId: { type: 'string', description: 'Optional target workspaceId (defaults to current workspace).' },
+                    force: { type: 'boolean', description: 'Force foreground switch even if already detected in foreground (default false).' },
+                },
+            },
+            async execute(args: Record<string, any> = {}) {
+                const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim()
+                    ? args.sessionId.trim()
+                    : (process.env.KALICODE_SESSION_ID || '');
+                const workspaceId = typeof args.workspaceId === 'string' && args.workspaceId.trim()
+                    ? args.workspaceId.trim()
+                    : (process.env.KALICODE_WORKSPACE_ID || '');
+                const data = await callChannelA('POST', '/app/return-session', {
+                    sessionId,
+                    workspaceId,
+                    force: Boolean(args.force),
+                });
+                return jsonText(data, !data.ok);
             },
         },
     ];

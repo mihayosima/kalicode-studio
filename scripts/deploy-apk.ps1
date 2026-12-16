@@ -16,7 +16,7 @@ $env:JAVA_HOME = "$tc\jdk\current"
 $env:ANDROID_HOME = "$tc\sdk"
 $env:ANDROID_SDK_ROOT = "$tc\sdk"
 $env:PATH = "$tc\jdk\current\bin;$tc\sdk\cmdline-tools\latest\bin;$env:PATH"
-$env:ANDROID_ADB_SERVER_PORT = "5037"
+if (-not $env:ANDROID_ADB_SERVER_PORT) { $env:ANDROID_ADB_SERVER_PORT = "5037" }
 
 Write-Host "=== 1. Build web assets & sync Capacitor Android ==="
 Push-Location $root

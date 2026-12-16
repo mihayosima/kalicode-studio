@@ -6,7 +6,9 @@ import type {
   AndroidMcpConfig,
   BackgroundPolicy,
   EffortLevel,
+  ExecutionMode,
   ModelProfile,
+  VoicePostProcessRouteConfig,
   WorkspacePolicy,
   WorkspaceRecord,
 } from '@kalicode/shared';
@@ -20,9 +22,11 @@ export interface DaemonConfig {
   asrIdleTtlSec: number;
   token: string;
   backgroundPolicy: BackgroundPolicy;
+  defaultPermissionMode: ExecutionMode;
   idleSessionTtlMs: number;
   maxWarmGlobal: number;
   androidMcp: AndroidMcpConfig;
+  voicePostProcess: VoicePostProcessRouteConfig;
   workspacePolicy: WorkspacePolicy;
   modelProfiles: ModelProfile[];
   workspaces: Record<string, WorkspaceRecord>;
@@ -151,6 +155,7 @@ export class ConfigStore {
           asrIdleTtlSec: raw.asrIdleTtlSec ?? 600,
           token: raw.token ?? crypto.randomBytes(24).toString('hex'),
           backgroundPolicy: raw.backgroundPolicy ?? 'power-save',
+          defaultPermissionMode: raw.defaultPermissionMode ?? 'bypassPermissions',
           idleSessionTtlMs: raw.idleSessionTtlMs ?? 3 * 60 * 1000,
           maxWarmGlobal: raw.maxWarmGlobal ?? 2,
           androidMcp: raw.androidMcp ?? {
@@ -158,6 +163,13 @@ export class ConfigStore {
             tier1Readonly: true,
             tier2AppLink: false,
             tier3UiControl: false,
+          },
+          voicePostProcess: {
+            provider: raw.voicePostProcess?.provider === 'custom' ? 'custom' : 'inherit',
+            baseUrl: raw.voicePostProcess?.baseUrl ?? '',
+            model: raw.voicePostProcess?.model ?? '',
+            apiKey: raw.voicePostProcess?.apiKey ?? '',
+            disableThinking: raw.voicePostProcess?.disableThinking ?? true,
           },
           workspacePolicy: {
             allowedRoots: raw.workspacePolicy?.allowedRoots?.length
@@ -191,6 +203,7 @@ export class ConfigStore {
       asrIdleTtlSec: 600,
       token: process.env.KALICODE_TOKEN ?? crypto.randomBytes(24).toString('hex'),
       backgroundPolicy: 'power-save',
+      defaultPermissionMode: 'bypassPermissions',
       idleSessionTtlMs: 3 * 60 * 1000,
       maxWarmGlobal: 2,
       androidMcp: {
@@ -198,6 +211,13 @@ export class ConfigStore {
         tier1Readonly: true,
         tier2AppLink: false,
         tier3UiControl: false,
+      },
+      voicePostProcess: {
+        provider: 'inherit',
+        baseUrl: '',
+        model: '',
+        apiKey: '',
+        disableThinking: true,
       },
       workspacePolicy: {
         allowedRoots: [defaultAllowedRoot()],
@@ -227,13 +247,35 @@ export class ConfigStore {
     return this.config;
   }
 
+  getRedactedVoicePostProcess(): Omit<VoicePostProcessRouteConfig, 'apiKey'> & { hasApiKey: boolean } {
+    const vp = this.config.voicePostProcess;
+    return {
+      provider: vp.provider,
+      baseUrl: vp.baseUrl || '',
+      model: vp.model || '',
+      disableThinking: vp.disableThinking ?? true,
+      hasApiKey: Boolean(vp.apiKey && vp.apiKey.trim().length > 0),
+    };
+  }
+
   update(patch: Partial<DaemonConfig>): DaemonConfig {
+    const nextVp = patch.voicePostProcess
+      ? {
+          ...this.config.voicePostProcess,
+          ...patch.voicePostProcess,
+          apiKey:
+            patch.voicePostProcess.apiKey !== undefined
+              ? patch.voicePostProcess.apiKey
+              : this.config.voicePostProcess.apiKey,
+        }
+      : this.config.voicePostProcess;
     this.config = {
       ...this.config,
       ...patch,
       androidMcp: patch.androidMcp
         ? { ...this.config.androidMcp, ...patch.androidMcp }
         : this.config.androidMcp,
+      voicePostProcess: nextVp,
       workspacePolicy: patch.workspacePolicy
         ? {
             ...this.config.workspacePolicy,
