@@ -305,12 +305,17 @@ export function WorkspaceCodeView({
                 <button
                   type="button"
                   onClick={async () => {
-                    if (!previewMock) {
-                      await client.revertGitFile(workspace.id, activeViewer.path);
-                      onRefreshGit();
+                    if (!window.confirm(`确定撤销 ${activeViewer.path} 的未提交改动吗？`)) return;
+                    try {
+                      if (!previewMock) {
+                        await client.revertGitFile(workspace.id, activeViewer.path);
+                        onRefreshGit();
+                      }
+                      setActiveViewer(null);
+                      onToast('已撤销该文件改动');
+                    } catch (err) {
+                      onToast(err instanceof Error ? err.message : '撤销改动失败');
                     }
-                    setActiveViewer(null);
-                    onToast('已撤销该文件改动');
                   }}
                   className="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
                   title="撤销改动"
@@ -621,7 +626,11 @@ export function WorkspaceCodeView({
               </button>
               <button
                 type="button"
-                onClick={() => void handleDeleteEntry(actionNode.path)}
+                onClick={() => {
+                  const target = actionNode.path;
+                  if (!window.confirm(`确定删除 ${target} 吗？`)) return;
+                  void handleDeleteEntry(target);
+                }}
                 className="w-full px-4 py-3.5 text-left text-[var(--danger)] hover:bg-[var(--danger-soft)] flex items-center gap-2 cursor-pointer"
               >
                 <Trash2 className="w-4 h-4" />

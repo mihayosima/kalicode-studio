@@ -62,6 +62,7 @@ import {
   NewSessionPickerSheet,
   NewWorkspaceSheet,
   type QuickSheetKind,
+  runtimeShortLabel,
   SessionHistorySheet,
   ShareSessionSheet,
   WorkspaceManageSheet,
@@ -140,9 +141,9 @@ function foldEventsToTurns(events: TurnEvent[]): RenderedTurn[] {
       });
     } else if (ev.type === 'tool_result') {
       const targetId = typeof ev.data.toolUseId === 'string' ? ev.data.toolUseId : '';
-      const matched =
-        (targetId ? current.tools.find((t) => t.id === targetId) : undefined) ??
-        current.tools[current.tools.length - 1];
+      const matched = targetId
+        ? current.tools.find((t) => t.id === targetId)
+        : current.tools[current.tools.length - 1];
       if (matched) {
         matched.result = String(ev.data.content ?? '');
         matched.isError = Boolean(ev.data.isError);
@@ -407,7 +408,11 @@ export function App() {
     () => hosts.find((h) => h.id === activeHostId) ?? hosts[0],
     [hosts, activeHostId]
   );
-  const clientRef = useRef<KaliCodeClient>(new KaliCodeClient(activeHost));
+  const clientInitRef = useRef<KaliCodeClient | null>(null);
+  if (!clientInitRef.current) {
+    clientInitRef.current = new KaliCodeClient(activeHost);
+  }
+  const clientRef = useRef<KaliCodeClient>(clientInitRef.current);
 
   // Level 1 Tabs & Navigation
   const [homeTab, setHomeTab] = useState<'projects' | 'activity' | 'settings'>('projects');
@@ -453,7 +458,11 @@ export function App() {
           androidMcp: { enabled: false, tier1Readonly: true, tier2AppLink: false, tier3UiControl: false },
           voicePostProcess: { provider: 'inherit', baseUrl: '', model: '', hasApiKey: false, disableThinking: true },
           asrIdleTtlSec: 600,
-          runtimes: [],
+          runtimes: [
+            { id: 'claude-code', name: 'Claude Code CLI', supportedModes: ['plan', 'acceptEdits', 'bypassPermissions', 'auto', 'manual'], installed: true, authenticated: true, version: '2.1.346' },
+            { id: 'codex', name: 'Codex CLI', supportedModes: ['plan', 'acceptEdits', 'bypassPermissions', 'auto'], installed: true, authenticated: false, authHint: 'codex login --device-auth', version: '0.180.0' },
+            { id: 'agy', name: 'Antigravity CLI', supportedModes: ['plan', 'acceptEdits', 'bypassPermissions', 'auto'], installed: true, authenticated: false, authHint: 'agy login --no-browser', version: '1.6.4' },
+          ],
           asrProviders: [
             { id: 'deepseek-cloud', name: 'DeepSeek 云端 ASR', ready: true, mode: 'cloud' },
             { id: 'local-sensevoice', name: '本地离线 SenseVoice-Small (int8)', ready: true, mode: 'local-worker' },
@@ -523,6 +532,7 @@ export function App() {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [events, setEvents] = useState<TurnEvent[]>([]);
 
+  const [activeRuntimeId, setActiveRuntimeId] = useState<string>('claude-code');
   const [activeModelId, setActiveModelId] = useState<string>('deepseek-flash');
   const [activeEffort, setActiveEffort] = useState<EffortLevel>('high');
   const [activeMode, setActiveMode] = useState<ExecutionMode>('bypassPermissions');
@@ -863,6 +873,9 @@ export function App() {
       setWsConnected(ok);
       if (ok) {
         client.sendWs({ type: 'client_foreground', foreground: document.visibilityState === 'visible' });
+        if (activeWorkspaceIdRef.current) {
+          client.sendWs({ type: 'subscribe_workspace', workspaceId: activeWorkspaceIdRef.current });
+        }
         if (activeSessionIdRef.current) {
           client.sendWs({
             type: 'subscribe_session',
@@ -876,25 +889,28 @@ export function App() {
     const unsubMsg = client.onMessage((msg) => {
       if (msg.type === 'replay_batch') {
         if (msg.sessionId !== activeSessionIdRef.current) return;
+        const incomingMax = msg.events.reduce((m, e) => (e.seq > m ? e.seq : m), lastSeqRef.current);
+        if (incomingMax > lastSeqRef.current) {
+          lastSeqRef.current = incomingMax;
+          platformBridge.saveSessionLastSeq(msg.sessionId, incomingMax);
+        }
         setEvents((prev) => {
           const seen = new Set(prev.map((e) => e.seq));
           const merged = [...prev];
           for (const ev of msg.events) if (!seen.has(ev.seq)) merged.push(ev);
           merged.sort((a, b) => a.seq - b.seq);
-          const maxSeq = merged.length ? merged[merged.length - 1].seq : lastSeqRef.current;
-          lastSeqRef.current = maxSeq;
-          platformBridge.saveSessionLastSeq(msg.sessionId, maxSeq);
           return merged;
         });
         setSessions((prev) => prev.map((s) => (s.id === msg.session.id ? msg.session : s)));
       } else if (msg.type === 'turn_event') {
         if (msg.event.sessionId !== activeSessionIdRef.current) return;
-        setEvents((prev) => {
-          if (prev.some((e) => e.seq === msg.event.seq)) return prev;
-          const next = [...prev, msg.event];
+        if (msg.event.seq > lastSeqRef.current) {
           lastSeqRef.current = msg.event.seq;
           platformBridge.saveSessionLastSeq(msg.event.sessionId, msg.event.seq);
-          return next;
+        }
+        setEvents((prev) => {
+          if (prev.some((e) => e.seq === msg.event.seq)) return prev;
+          return [...prev, msg.event];
         });
         if (msg.event.type === 'assistant_text') {
           setStreaming((prev) => ({ ...prev, text: '' }));
@@ -929,12 +945,14 @@ export function App() {
         if (msg.sessionId !== activeSessionIdRef.current) return;
         setPendingPermissions((prev) => prev.filter((p) => p.requestId !== msg.requestId));
       } else if (msg.type === 'session_updated') {
-        setSessions((prev) => {
-          const exists = prev.some((s) => s.id === msg.session.id);
-          return exists
-            ? prev.map((s) => (s.id === msg.session.id ? msg.session : s))
-            : [msg.session, ...prev];
-        });
+        if (msg.session.workspaceId === activeWorkspaceIdRef.current) {
+          setSessions((prev) => {
+            const exists = prev.some((s) => s.id === msg.session.id);
+            return exists
+              ? prev.map((s) => (s.id === msg.session.id ? msg.session : s))
+              : [msg.session, ...prev];
+          });
+        }
         setAllSessions((prev) => {
           const exists = prev.some((s) => s.id === msg.session.id);
           return exists
@@ -1030,6 +1048,7 @@ export function App() {
     setPendingPermissions([]);
     setStreaming({ text: '', thinking: '' });
     platformBridge.saveLastWorkspaceId(ws.id);
+    setActiveRuntimeId(ws.defaultRuntime || 'claude-code');
     setActiveModelId(ws.defaultModelProfileId || models[0]?.id || 'deepseek-flash');
     setActiveEffort(ws.defaultEffort || 'high');
     setActiveMode(ws.defaultPermissionMode || hostInfo?.defaultPermissionMode || 'bypassPermissions');
@@ -1071,6 +1090,7 @@ export function App() {
     const ws = workspaces.find((w) => w.id === session.workspaceId) ?? activeWorkspace;
     setActiveSessionId(session.id);
     setActiveSessionKind(getSessionKind(session, ws));
+    setActiveRuntimeId(session.runtimeId || ws?.defaultRuntime || 'claude-code');
     setActiveModelId(session.modelProfileId);
     setActiveEffort(session.effortLevel ?? 'high');
     setActiveMode(session.permissionMode);
@@ -1116,7 +1136,7 @@ export function App() {
     setWsSegment('agent');
   };
 
-  const handleOpenQuickChat = async (startBlank = true) => {
+  const handleOpenQuickChat = async (startBlank = true, runtimeOverride?: string) => {
     platformBridge.haptic('light');
     if (preview) {
       const mockQuick: WorkspaceRecord = workspaces.find((w) => w.id === 'ws_quick_chat') ?? {
@@ -1126,12 +1146,13 @@ export function App() {
         kind: 'quick-chat',
         pinned: false,
         lastOpenedAt: Date.now(),
-        defaultRuntime: 'claude-code',
+        defaultRuntime: runtimeOverride ?? activeRuntimeId,
         defaultModelProfileId: models[0]?.id || 'deepseek-flash',
         defaultPermissionMode: hostInfo?.defaultPermissionMode ?? 'bypassPermissions',
       };
       setWorkspaces((prev) => (prev.some((w) => w.id === mockQuick.id) ? prev : [mockQuick, ...prev]));
       await selectWorkspace(mockQuick, undefined, 'chat');
+      if (runtimeOverride) setActiveRuntimeId(runtimeOverride);
       if (startBlank) handleNewChatDraft();
       return;
     }
@@ -1139,11 +1160,43 @@ export function App() {
       const { workspace } = await clientRef.current.openQuickChat();
       setWorkspaces((prev) => (prev.some((w) => w.id === workspace.id) ? prev : [workspace, ...prev]));
       await selectWorkspace(workspace, undefined, 'chat');
-      if (startBlank) {
-        handleNewChatDraft();
-      }
+      if (runtimeOverride) setActiveRuntimeId(runtimeOverride);
+      if (startBlank) handleNewChatDraft();
     } catch (e) {
       showToast(e instanceof Error ? e.message : '新建 Chat 失败');
+    }
+  };
+
+  const handleOpenQuickCode = async (runtimeOverride?: string) => {
+    platformBridge.haptic('light');
+    const rt = runtimeOverride ?? 'claude-code';
+    if (preview) {
+      const id = `ws_qc_${Date.now()}`;
+      const mockCode: WorkspaceRecord = {
+        id,
+        name: 'quick-demo',
+        path: '/home/dev/workspace/quick-code/quick-demo',
+        kind: 'code',
+        pinned: false,
+        lastOpenedAt: Date.now(),
+        defaultRuntime: rt,
+        defaultModelProfileId: models[0]?.id || 'deepseek-flash',
+        defaultPermissionMode: hostInfo?.defaultPermissionMode ?? 'bypassPermissions',
+      };
+      setWorkspaces((prev) => [mockCode, ...prev]);
+      await selectWorkspace(mockCode, undefined, 'code');
+      setActiveRuntimeId(rt);
+      handleNewChatDraft();
+      return;
+    }
+    try {
+      const { workspace } = await clientRef.current.createQuickCode(rt);
+      setWorkspaces((prev) => [workspace, ...prev.filter((w) => w.id !== workspace.id)]);
+      await selectWorkspace(workspace, undefined, 'code');
+      setActiveRuntimeId(rt);
+      handleNewChatDraft();
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : '新建 Code 失败');
     }
   };
 
@@ -1245,11 +1298,6 @@ export function App() {
     const off = platformBridge.onOpenSession(({ sessionId, workspaceId }) => {
       void returnToSessionByIdRef.current(sessionId, workspaceId);
     });
-    void platformBridge.consumePendingOpenSession().then((pending) => {
-      if (pending?.sessionId) {
-        void returnToSessionByIdRef.current(pending.sessionId, pending.workspaceId);
-      }
-    });
     return off;
   }, []);
 
@@ -1349,6 +1397,7 @@ export function App() {
   const handleDeleteSession = async (id: string) => {
     if (!preview) await clientRef.current.deleteSession(id);
     setSessions((prev) => prev.filter((s) => s.id !== id));
+    setAllSessions((prev) => prev.filter((s) => s.id !== id));
     if (activeSessionId === id) {
       setActiveSessionId(null);
       setEvents([]);
@@ -1423,23 +1472,31 @@ export function App() {
       return;
     }
 
-    let targetSessionId = activeSessionId;
+    let targetSessionId = activeSessionIdRef.current ?? activeSessionId;
     if (!targetSessionId) {
-      const { session } = await clientRef.current.createSession({
-        workspaceId: activeWorkspace.id,
-        kind: activeSessionKind,
-        modelProfileId: activeModelId,
-        effortLevel: activeEffort,
-        permissionMode: activeMode,
-      });
-      setSessions((prev) => [session, ...prev]);
-      targetSessionId = session.id;
-      setActiveSessionId(session.id);
-      lastSeqRef.current = 0;
-      clientRef.current.sendWs({ type: 'subscribe_session', sessionId: session.id, lastSeq: 0 });
+      try {
+        const { session } = await clientRef.current.createSession({
+          workspaceId: activeWorkspace.id,
+          kind: activeSessionKind,
+          runtimeId: activeRuntimeId,
+          modelProfileId: activeModelId,
+          effortLevel: activeEffort,
+          permissionMode: activeMode,
+        });
+        setSessions((prev) => [session, ...prev]);
+        setAllSessions((prev) => [session, ...prev.filter((s) => s.id !== session.id)]);
+        targetSessionId = session.id;
+        setActiveSessionId(session.id);
+        activeSessionIdRef.current = session.id;
+        lastSeqRef.current = 0;
+        clientRef.current.sendWs({ type: 'subscribe_session', sessionId: session.id, lastSeq: 0 });
+      } catch (e) {
+        showToast(e instanceof Error ? e.message : '创建会话失败');
+        return;
+      }
     }
 
-    const prevInput = inputText;
+    const restoreText = overridePrompt !== undefined ? prompt : inputText;
     const prevPending = pendingAttachments;
     const attachments = pendingAttachments.map((p) => p.att);
     setInputText('');
@@ -1459,7 +1516,7 @@ export function App() {
       if (res.effortLevel) setActiveEffort(res.effortLevel);
       if (res.permissionMode) setActiveMode(res.permissionMode);
     } catch (e) {
-      setInputText(prevInput);
+      setInputText(restoreText);
       setPendingAttachments(prevPending);
       showToast(e instanceof Error ? e.message : '发送失败，已保留输入内容');
     }
@@ -1543,6 +1600,10 @@ export function App() {
       renameDir,
     });
     setWorkspaces((prev) => prev.map((w) => (w.id === oldId ? updated : w)));
+    if (oldId !== updated.id) {
+      setSessions((prev) => prev.map((s) => (s.workspaceId === oldId ? { ...s, workspaceId: updated.id } : s)));
+      setAllSessions((prev) => prev.map((s) => (s.workspaceId === oldId ? { ...s, workspaceId: updated.id } : s)));
+    }
     if (activeWorkspaceId === oldId) {
       setActiveWorkspaceId(updated.id);
       platformBridge.saveLastWorkspaceId(updated.id);
@@ -1559,6 +1620,7 @@ export function App() {
     if (activeWorkspaceId === ws.id) {
       setActiveWorkspaceId(null);
       setActiveSessionId(null);
+      setSessions([]);
       setEvents([]);
       setWsSegment('agent');
     }
@@ -1750,37 +1812,33 @@ export function App() {
                   </>
                 )}
 
-                {/* Quick New Chat & New Code Dual Action Strip */}
+                {/* Quick New Chat & New Code Dual Action Strip (Fully Aligned) */}
                 {sessionFilter !== 'workspaces' && !multiSelectMode && !projectSearch.trim() && (
-                  <div className="grid grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-2 gap-2.5 anim-enter">
                     <button
                       type="button"
                       onClick={() => void handleOpenQuickChat(true)}
-                      className="px-3.5 py-3 rounded-2xl bg-[var(--surface-1)] border border-[var(--accent-line)] flex items-center gap-2.5 text-left hover:bg-[var(--surface-2)] transition cursor-pointer pressable"
+                      className="px-3.5 py-3 rounded-2xl bg-[var(--surface-1)] border border-[var(--line)] hover:border-[var(--accent-line)] flex items-center gap-2.5 text-left transition cursor-pointer pressable"
                     >
                       <div className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] flex items-center justify-center shrink-0">
                         <Sparkles className="w-4 h-4 text-[var(--accent)]" />
                       </div>
                       <div className="min-w-0">
-                        <div className="text-[13px] font-semibold text-[var(--fg)] truncate">新建 Chat</div>
-                        <div className="text-[10px] font-mono text-[var(--fg-muted)] truncate">~/.kalicode/quick-chat</div>
+                        <div className="text-[13.5px] font-semibold text-[var(--fg)] tracking-tight truncate">新建 Chat</div>
+                        <div className="text-[10.5px] font-mono text-[var(--fg-muted)] truncate">quick-chat</div>
                       </div>
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        platformBridge.haptic('light');
-                        setNewSessionPickerKind('code');
-                        setQuickSheet('new-session');
-                      }}
-                      className="px-3.5 py-3 rounded-2xl bg-[var(--surface-1)] border border-[var(--line)] flex items-center gap-2.5 text-left hover:bg-[var(--surface-2)] transition cursor-pointer pressable"
+                      onClick={() => void handleOpenQuickCode()}
+                      className="px-3.5 py-3 rounded-2xl bg-[var(--surface-1)] border border-[var(--line)] hover:border-[var(--accent-line)] flex items-center gap-2.5 text-left transition cursor-pointer pressable"
                     >
                       <div className="w-8 h-8 rounded-xl bg-[var(--surface-2)] flex items-center justify-center shrink-0">
                         <FolderGit2 className="w-4 h-4 text-[var(--fg)]" />
                       </div>
                       <div className="min-w-0">
-                        <div className="text-[13px] font-semibold text-[var(--fg)] truncate">新建 Code</div>
-                        <div className="text-[10px] text-[var(--fg-muted)] truncate">选择目录</div>
+                        <div className="text-[13.5px] font-semibold text-[var(--fg)] tracking-tight truncate">新建 Code</div>
+                        <div className="text-[10.5px] font-mono text-[var(--fg-muted)] truncate">独立目录</div>
                       </div>
                     </button>
                   </div>
@@ -1889,8 +1947,11 @@ export function App() {
                                     >
                                       {isChat ? 'Chat' : 'Code'}
                                     </span>
+                                    <span className="px-1.5 py-0.5 rounded bg-[var(--surface-2)] text-[var(--fg-muted)] font-mono text-[10px] shrink-0">
+                                      {runtimeShortLabel(sess.runtimeId)}
+                                    </span>
                                     {dirPath && <span className="font-mono truncate min-w-0">{dirPath}</span>}
-                                    <span className="shrink-0">· {formatRelTime(sess.updatedAt)}</span>
+                                    <span className="shrink-0 tabular-nums">· {formatRelTime(sess.updatedAt)}</span>
                                   </div>
                                 </div>
                               </button>
@@ -2210,15 +2271,15 @@ export function App() {
         /* LEVEL 2: FOCUSED WORKSPACE (对话 / 代码 / 运行)                       */
         /* ===================================================================== */
         <>
-          {/* Ultra-Clean 48px Header */}
-          <header className="px-2.5 h-12 flex items-center justify-between gap-2 shrink-0 max-w-2xl w-full mx-auto">
+          {/* Glass 48px Header (OnePlus 7 Pro 90Hz) */}
+          <header className="glass-bar px-2.5 h-12 flex items-center justify-between gap-2 shrink-0 max-w-2xl w-full mx-auto">
             <button
               type="button"
               onClick={leaveWorkspace}
-              className="h-9 px-2 rounded-lg flex items-center gap-0.5 text-[14px] font-medium text-[var(--fg)] hover:bg-[var(--surface-1)] cursor-pointer shrink-0 pressable"
+              className="h-9 px-2 rounded-xl flex items-center gap-0.5 text-[14px] font-medium text-[var(--fg)] hover:bg-[var(--surface-1)] cursor-pointer shrink-0 pressable"
             >
               <ChevronLeft className="w-4 h-4 text-[var(--fg-muted)]" />
-              <span>会话</span>
+              <span>返回</span>
             </button>
 
             <button
@@ -2229,14 +2290,16 @@ export function App() {
               }}
               className="min-w-0 flex-1 px-2 py-1 rounded-xl hover:bg-[var(--surface-1)] transition text-center cursor-pointer pressable"
             >
-              <div className="text-[13px] font-semibold text-[var(--fg)] flex items-center justify-center gap-1 leading-tight">
+              <div className="text-[13.5px] font-semibold tracking-tight text-[var(--fg)] flex items-center justify-center gap-1.5 leading-tight">
                 <span className="truncate">
                   {activeSessionKind === 'chat' ? 'Chat' : activeWorkspace.name}
                 </span>
-                <span className="text-[11px] font-normal text-[var(--fg-muted)] shrink-0">
-                  · {shortModelLabel}
+                <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-[var(--surface-2)] text-[var(--fg-muted)] shrink-0">
+                  {activeRuntimeId === 'codex' || activeRuntimeId === 'agy'
+                    ? runtimeShortLabel(activeRuntimeId)
+                    : shortModelLabel}
                 </span>
-                <ChevronDown className="w-3 h-3 text-[var(--fg-muted)] shrink-0" />
+                <ChevronDown className="w-3 h-3 text-[var(--fg-faint)] shrink-0" />
               </div>
               <div className="text-[10.5px] font-mono text-[var(--fg-muted)] truncate leading-tight mt-0.5">
                 {formatShortPath(activeWorkspace.path)}
@@ -2311,7 +2374,7 @@ export function App() {
                 >
                   <span>代码</span>
                   {gitFiles.length > 0 && (
-                    <span className="text-[10px] font-mono px-1.5 py-0.2 rounded-full bg-[var(--warn-soft)] text-[var(--warn)]">
+                    <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-full bg-[var(--warn-soft)] text-[var(--warn)]">
                       {gitFiles.length}
                     </span>
                   )}
@@ -2386,9 +2449,9 @@ export function App() {
                     )}
 
                     {turns.length === 0 ? (
-                      <div className="py-12 space-y-5">
+                      <div className="py-10 space-y-5 anim-enter">
                         <div className="space-y-1 px-1">
-                          <h2 className="text-xl font-semibold tracking-tight text-[var(--fg)]">
+                          <h2 className="text-[22px] font-bold tracking-tight text-[var(--fg)]">
                             {activeSessionKind === 'chat' ? 'Chat' : activeWorkspace.name}
                           </h2>
                           <div className="text-[11px] font-mono text-[var(--fg-muted)] truncate">
@@ -2396,24 +2459,57 @@ export function App() {
                           </div>
                         </div>
 
+                        {/* Engine picker only before first message — locks once session starts */}
+                        {!activeSessionId && hostInfo?.runtimes && hostInfo.runtimes.length > 0 && (
+                          <div className="grid grid-cols-3 gap-2">
+                            {hostInfo.runtimes.map((rt) => {
+                              const selected = activeRuntimeId === rt.id;
+                              const disabled = rt.installed === false;
+                              return (
+                                <button
+                                  key={rt.id}
+                                  type="button"
+                                  disabled={disabled}
+                                  onClick={() => {
+                                    platformBridge.haptic('light');
+                                    setActiveRuntimeId(rt.id);
+                                  }}
+                                  className={`py-2 px-2 rounded-xl border text-center transition cursor-pointer pressable disabled:opacity-40 ${
+                                    selected
+                                      ? 'bg-[var(--accent-soft)] border-[var(--accent-line)]'
+                                      : 'bg-[var(--surface-1)] border-[var(--line)]'
+                                  }`}
+                                >
+                                  <div className={`text-[12.5px] font-semibold ${selected ? 'text-[var(--accent)]' : 'text-[var(--fg)]'}`}>
+                                    {runtimeShortLabel(rt.id)}
+                                  </div>
+                                  <div className={`text-[10px] mt-0.5 ${rt.authenticated === false ? 'text-[var(--warn)]' : 'text-[var(--fg-muted)]'}`}>
+                                    {rt.installed === false ? '未安装' : rt.authenticated === false ? '待登录' : rt.id === 'claude-code' ? 'API' : '订阅'}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
                         <div className="grouped-list">
                           {(activeSessionKind === 'chat'
                             ? [
-                                '查看当前电量、网络和通知栏消息',
-                                '总结今天日程并设一个 20 分钟倒计时',
-                                '截屏查看当前手机界面',
+                                '查电量、网络和通知',
+                                '看今天日程',
+                                '截屏查看当前界面',
                               ]
                             : [
-                                '梳理项目目录结构与核心模块',
-                                '检查当前代码的潜在问题',
-                                '审查最近改动并给出优化建议',
+                                '梳理项目结构',
+                                '检查潜在 Bug',
+                                '审查最近改动',
                               ]
                           ).map((prompt) => (
                             <button
                               key={prompt}
                               type="button"
                               onClick={() => void handleSend(prompt)}
-                              className="grouped-row w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left text-[13px] text-[var(--fg)] hover:bg-[var(--surface-2)] transition cursor-pointer pressable"
+                              className="grouped-row w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left text-[13.5px] text-[var(--fg)] hover:bg-[var(--surface-2)] transition cursor-pointer pressable"
                             >
                               <span>{prompt}</span>
                               <ChevronRight className="w-4 h-4 text-[var(--fg-faint)] shrink-0" />
@@ -2677,6 +2773,8 @@ export function App() {
       <ModelEffortModeSheet
         open={quickSheet === 'model'}
         onClose={() => setQuickSheet(null)}
+        runtimes={hostInfo?.runtimes}
+        activeRuntimeId={activeRuntimeId}
         models={models}
         activeModelId={activeModelId}
         onSelectModel={async (id) => {
@@ -2686,14 +2784,18 @@ export function App() {
             setActiveEffort(found.defaultEffort);
           }
           if (activeWorkspace && !preview) {
-            await clientRef.current.updateWorkspace(activeWorkspace.id, { defaultModelProfileId: id }).catch(() => {});
+            const wsId = activeWorkspace.id;
+            setWorkspaces((prev) => prev.map((w) => (w.id === wsId ? { ...w, defaultModelProfileId: id } : w)));
+            await clientRef.current.updateWorkspace(wsId, { defaultModelProfileId: id }).catch(() => {});
           }
         }}
         activeEffort={activeEffort}
         onSelectEffort={async (effort) => {
           setActiveEffort(effort);
           if (activeWorkspace && !preview) {
-            await clientRef.current.updateWorkspace(activeWorkspace.id, { defaultEffort: effort }).catch(() => {});
+            const wsId = activeWorkspace.id;
+            setWorkspaces((prev) => prev.map((w) => (w.id === wsId ? { ...w, defaultEffort: effort } : w)));
+            await clientRef.current.updateWorkspace(wsId, { defaultEffort: effort }).catch(() => {});
           }
         }}
         activeMode={activeMode}
@@ -2734,16 +2836,18 @@ export function App() {
         open={quickSheet === 'new-session'}
         onClose={() => setQuickSheet(null)}
         initialKind={newSessionPickerKind}
+        runtimes={hostInfo?.runtimes}
+        defaultRuntimeId={activeRuntimeId}
         workspaces={workspaces}
-        onCreateSession={async (kind, ws) => {
-          if (kind === 'chat' && !ws) {
-            await handleOpenQuickChat(true);
+        onCreateSession={async (kind, ws, rtId) => {
+          if (!ws) {
+            if (kind === 'chat') await handleOpenQuickChat(true, rtId);
+            else await handleOpenQuickCode(rtId);
             return;
           }
-          if (ws) {
-            await selectWorkspace(ws, undefined, kind);
-            handleNewChatDraft();
-          }
+          await selectWorkspace(ws, undefined, kind);
+          setActiveRuntimeId(rtId);
+          handleNewChatDraft();
         }}
         onCreateWorkspace={(kind) => {
           setPendingWorkspaceKind(kind);
@@ -2791,7 +2895,7 @@ export function App() {
       {lightboxUrl && (
         <div
           onClick={() => setLightboxUrl(null)}
-          className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4 anim-enter"
+          className="fixed top-0 right-0 bottom-0 left-0 z-50 bg-black/90 flex items-center justify-center p-4 anim-enter"
         >
           <button
             type="button"

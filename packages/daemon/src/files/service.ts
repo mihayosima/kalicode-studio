@@ -47,7 +47,7 @@ const IGNORED_DIRS = new Set([
 ]);
 
 export class FileAndGitService {
-  private watchers = new Map<string, FSWatcher>();
+  private watchers = new Map<string, { watcher: FSWatcher; clearTimer: () => void }>();
   private changeListeners = new Set<(workspaceId: string, paths: string[]) => void>();
 
   constructor(private readonly wsManager: WorkspaceManager) {}
@@ -60,11 +60,12 @@ export class FileAndGitService {
   ensureWatching(workspaceId: string): void {
     if (this.watchers.has(workspaceId)) return;
     const ws = this.wsManager.getWorkspace(workspaceId);
-    if (!ws) return;
+    if (!ws || ws.kind === 'quick-chat') return;
 
     let pending = new Set<string>();
     let timer: NodeJS.Timeout | undefined;
     const flush = () => {
+      timer = undefined;
       if (pending.size === 0) return;
       const list = Array.from(pending);
       pending = new Set();
@@ -88,14 +89,33 @@ export class FileAndGitService {
     };
 
     watcher.on('add', onEvent).on('change', onEvent).on('unlink', onEvent);
-    this.watchers.set(workspaceId, watcher);
+    this.watchers.set(workspaceId, {
+      watcher,
+      clearTimer: () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        pending.clear();
+      },
+    });
+  }
+
+  async closeWatcher(workspaceId: string): Promise<void> {
+    const entry = this.watchers.get(workspaceId);
+    if (!entry) return;
+    this.watchers.delete(workspaceId);
+    entry.clearTimer();
+    await entry.watcher.close().catch(() => {});
   }
 
   async closeAllWatchers(): Promise<void> {
-    for (const w of this.watchers.values()) {
-      await w.close().catch(() => {});
-    }
+    const entries = Array.from(this.watchers.values());
     this.watchers.clear();
+    for (const entry of entries) {
+      entry.clearTimer();
+      await entry.watcher.close().catch(() => {});
+    }
   }
 
   async getFileTree(workspaceId: string, maxDepth = 4): Promise<FileTreeNode[]> {
@@ -179,15 +199,32 @@ export class FileAndGitService {
     if (!cleaned) throw new Error('文件路径不能为空');
 
     const ws = workspaceId ? this.wsManager.getWorkspace(workspaceId) : undefined;
-    let resolved: string;
+    const policy = this.wsManager.getPolicy();
+    let candidate: string;
     if (cleaned.startsWith('~/')) {
-      resolved = path.resolve(os.homedir(), cleaned.slice(2));
+      candidate = path.resolve(os.homedir(), cleaned.slice(2));
     } else if (path.isAbsolute(cleaned)) {
-      resolved = path.resolve(cleaned);
+      candidate = path.resolve(cleaned);
     } else if (ws) {
-      resolved = path.resolve(ws.path, cleaned);
+      candidate = path.resolve(ws.path, cleaned);
     } else {
-      resolved = path.resolve(os.homedir(), cleaned);
+      candidate = path.resolve(os.homedir(), cleaned);
+    }
+
+    let resolved: string;
+    try {
+      const realResolved = fs.existsSync(candidate) ? fs.realpathSync(candidate) : candidate;
+      const denied = this.wsManager.policyEngine.findDeniedPath(realResolved, policy);
+      if (denied) {
+        throw new Error(`安全拦截：禁止预览受保护路径 (${denied})`);
+      }
+      if (ws && !path.isAbsolute(cleaned)) {
+        resolved = this.wsManager.policyEngine.resolveScopedFile(ws.path, cleaned, policy);
+      } else {
+        resolved = realResolved;
+      }
+    } catch (err) {
+      throw err instanceof Error ? err : new Error(String(err));
     }
 
     if (!fs.existsSync(resolved)) {
@@ -295,11 +332,19 @@ export class FileAndGitService {
     return p.trim();
   }
 
+  private assertNotGitInternal(workspaceRoot: string, absPath: string, actionLabel: string): void {
+    const rel = path.relative(workspaceRoot, absPath).replace(/\\/g, '/');
+    if (rel === '.git' || rel.startsWith('.git/')) {
+      throw new Error(`安全保护：禁止${actionLabel} .git 核心目录`);
+    }
+  }
+
   writeFile(workspaceId: string, relPath: string, content: string): { path: string; size: number } {
     const ws = this.wsManager.getWorkspace(workspaceId);
     if (!ws) throw new Error(`工作区不存在：${workspaceId}`);
     if (ws.kind === 'readonly-media') throw new Error('只读工作区禁止写入文件');
     const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, relPath, this.wsManager.getPolicy());
+    this.assertNotGitInternal(ws.path, full, '修改');
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, content, 'utf-8');
     return {
@@ -316,8 +361,10 @@ export class FileAndGitService {
     if (!clean) throw new Error('名称不能为空');
     const policy = this.wsManager.getPolicy();
     const entry = this.wsManager.policyEngine.resolveScopedEntry(ws.path, clean, policy);
+    this.assertNotGitInternal(ws.path, entry, '创建');
     if (lstatExists(entry)) throw new Error(`目标已存在：${clean}`);
     const full = this.wsManager.policyEngine.resolveScopedFile(ws.path, clean, policy);
+    this.assertNotGitInternal(ws.path, full, '创建');
 
     if (kind === 'directory') {
       fs.mkdirSync(full, { recursive: true });
@@ -336,6 +383,8 @@ export class FileAndGitService {
     const src = this.wsManager.policyEngine.resolveScopedEntry(ws.path, fromPath, policy);
     const dst = this.wsManager.policyEngine.resolveScopedEntry(ws.path, toPath, policy);
     if (path.resolve(src) === path.resolve(ws.path)) throw new Error('禁止重命名工作区根目录');
+    this.assertNotGitInternal(ws.path, src, '重命名');
+    this.assertNotGitInternal(ws.path, dst, '重命名到');
     if (!lstatExists(src)) throw new Error(`源路径不存在：${fromPath}`);
     if (lstatExists(dst)) throw new Error(`目标路径已存在：${toPath}`);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -375,18 +424,20 @@ export class FileAndGitService {
       try {
         const { stdout } = await execFileAsync(
           'rg',
-          ['--no-heading', '--line-number', '--max-count', '4', '--max-filesize', '512K', '-i', '--', q, '.'],
+          ['--null', '--no-heading', '--line-number', '--max-count', '4', '--max-filesize', '512K', '-i', '--', q, '.'],
           { cwd: ws.path, timeout: 6000, maxBuffer: 512 * 1024 }
         );
         const hits: FileSearchHit[] = [];
         for (const line of stdout.split('\n')) {
           if (!line.trim()) continue;
-          const first = line.indexOf(':');
-          const second = first >= 0 ? line.indexOf(':', first + 1) : -1;
-          if (first < 0 || second < 0) continue;
-          const filePath = line.slice(0, first).replace(/^\.\//, '');
-          const lineNum = Number(line.slice(first + 1, second));
-          const text = line.slice(second + 1).trim().slice(0, 160);
+          const nul = line.indexOf('\0');
+          if (nul < 0) continue;
+          const rest = line.slice(nul + 1);
+          const colon = rest.indexOf(':');
+          if (colon < 0) continue;
+          const filePath = line.slice(0, nul).replace(/^\.\//, '');
+          const lineNum = Number(rest.slice(0, colon));
+          const text = rest.slice(colon + 1).trim().slice(0, 160);
           hits.push({ path: filePath, matchType: 'content', line: lineNum, text });
           if (hits.length >= 60) break;
         }

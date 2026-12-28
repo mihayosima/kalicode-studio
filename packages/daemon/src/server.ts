@@ -32,6 +32,8 @@ import { WorkspaceManager } from './workspace/manager.js';
 import { TurnLogStore } from './events/turnLog.js';
 import { AgentRuntimeRegistry } from './runtime/types.js';
 import { ClaudeCodeRuntime } from './runtime/claudeCodeRuntime.js';
+import { CodexCliRuntime } from './runtime/codexCliRuntime.js';
+import { AgyCliRuntime } from './runtime/agyCliRuntime.js';
 import { ModalityNegotiator } from './modality/negotiator.js';
 import { AsrWorkerManager } from './voice/asrWorkerManager.js';
 import { DeepSeekCloudAsr } from './voice/deepSeekCloudAsr.js';
@@ -113,7 +115,11 @@ async function main() {
   const turnLog = new TurnLogStore(store.dataDir);
   const runtimes = new AgentRuntimeRegistry();
   const claudeRuntime = new ClaudeCodeRuntime(store, turnLog);
+  const codexRuntime = new CodexCliRuntime(store, turnLog);
+  const agyRuntime = new AgyCliRuntime(store, turnLog);
   runtimes.register(claudeRuntime);
+  runtimes.register(codexRuntime);
+  runtimes.register(agyRuntime);
 
   const asrManager = new AsrWorkerManager(store);
   const deepSeekAsr = new DeepSeekCloudAsr(store);
@@ -128,6 +134,15 @@ async function main() {
     try {
       const tree = await fileService.getFileTree(workspaceId, 2);
       const files = tree.map((n) => n.path);
+      if (recentFilesCache.size >= 32) {
+        for (const [k, v] of recentFilesCache) {
+          if (v.expiresAt <= now) recentFilesCache.delete(k);
+        }
+        if (recentFilesCache.size >= 32) {
+          const oldest = recentFilesCache.keys().next().value;
+          if (oldest) recentFilesCache.delete(oldest);
+        }
+      }
       recentFilesCache.set(workspaceId, { files, expiresAt: now + 30_000 });
       return files;
     } catch {
@@ -184,8 +199,11 @@ async function main() {
 
     const authHeader = req.headers.authorization;
     const queryToken = (req.query as Record<string, string | undefined>)?.token;
-    const provided = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : queryToken;
-    if (provided !== store.get().token) {
+    const provided = (authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : queryToken) ?? '';
+    const expected = store.get().token;
+    const a = Buffer.from(provided, 'utf-8');
+    const b = Buffer.from(expected, 'utf-8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       return reply.code(401).send({ error: 'Unauthorized: invalid Bearer token' });
     }
   });
@@ -222,7 +240,7 @@ async function main() {
       androidMcp: cur.androidMcp,
       voicePostProcess: store.getRedactedVoicePostProcess(),
       asrIdleTtlSec: cur.asrIdleTtlSec,
-      runtimes: runtimes.list(),
+      runtimes: await runtimes.listDetailed(),
       asrProviders: modality.listASRProviders(asrManager.isInstalled(), deepSeekAsr.isConfigured()),
       debugProxyPort: cur.debugProxyPort,
     };
@@ -240,17 +258,31 @@ async function main() {
       voicePostProcess?: Partial<VoicePostProcessRouteConfig>;
     };
     const validModes: ExecutionMode[] = ['plan', 'acceptEdits', 'bypassPermissions', 'auto', 'manual', 'dontAsk'];
+    const validPolicies: BackgroundPolicy[] = ['power-save', 'kill-on-close', 'keep-running'];
     const safeDefaultMode =
       body.defaultPermissionMode && validModes.includes(body.defaultPermissionMode)
         ? body.defaultPermissionMode
         : undefined;
+    const safePolicy =
+      body.backgroundPolicy && validPolicies.includes(body.backgroundPolicy)
+        ? body.backgroundPolicy
+        : undefined;
+    const idleTtlNum = Number(body.idleSessionTtlMs);
+    const maxWarmNum = Number(body.maxWarmGlobal);
+    const asrTtlNum = Number(body.asrIdleTtlSec);
     const updated = store.update({
-      ...(body.hostName !== undefined ? { hostName: body.hostName } : {}),
-      ...(body.backgroundPolicy !== undefined ? { backgroundPolicy: body.backgroundPolicy } : {}),
+      ...(body.hostName !== undefined ? { hostName: String(body.hostName) } : {}),
+      ...(safePolicy !== undefined ? { backgroundPolicy: safePolicy } : {}),
       ...(safeDefaultMode !== undefined ? { defaultPermissionMode: safeDefaultMode } : {}),
-      ...(body.idleSessionTtlMs !== undefined ? { idleSessionTtlMs: Math.max(15000, Number(body.idleSessionTtlMs)) } : {}),
-      ...(body.maxWarmGlobal !== undefined ? { maxWarmGlobal: Math.max(1, Math.min(4, Number(body.maxWarmGlobal))) } : {}),
-      ...(body.asrIdleTtlSec !== undefined ? { asrIdleTtlSec: Math.max(60, Number(body.asrIdleTtlSec)) } : {}),
+      ...(body.idleSessionTtlMs !== undefined && Number.isFinite(idleTtlNum)
+        ? { idleSessionTtlMs: Math.max(15000, idleTtlNum) }
+        : {}),
+      ...(body.maxWarmGlobal !== undefined && Number.isFinite(maxWarmNum)
+        ? { maxWarmGlobal: Math.max(1, Math.min(4, Math.round(maxWarmNum))) }
+        : {}),
+      ...(body.asrIdleTtlSec !== undefined && Number.isFinite(asrTtlNum)
+        ? { asrIdleTtlSec: Math.max(60, Math.round(asrTtlNum)) }
+        : {}),
       ...(body.androidMcp !== undefined ? { androidMcp: { ...store.get().androidMcp, ...body.androidMcp } } : {}),
       ...(body.voicePostProcess !== undefined ? { voicePostProcess: { ...store.get().voicePostProcess, ...body.voicePostProcess } } : {}),
     });
@@ -273,6 +305,12 @@ async function main() {
 
   app.post('/api/workspaces/quick-chat', async () => {
     const workspace = wsManager.ensureQuickChatWorkspace();
+    return { workspace };
+  });
+
+  app.post('/api/workspaces/quick-code', async (req) => {
+    const body = (req.body ?? {}) as { runtimeId?: string };
+    const workspace = await wsManager.createQuickCodeWorkspace(body.runtimeId);
     return { workspace };
   });
 
@@ -299,8 +337,9 @@ async function main() {
         ? 'image/gif'
         : 'application/octet-stream';
     reply.header('Content-Type', mime);
+    reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Cache-Control', 'private, max-age=86400');
-    return reply.send(fs.readFileSync(full));
+    return reply.send(fs.createReadStream(full));
   });
 
   // --- Android MCP Unified Bridge Status & Bootstrap ---
@@ -474,7 +513,7 @@ async function main() {
         postProcessMode?: VoicePostProcessMode;
         skipLlm?: boolean;
       };
-      if (!body.audioBase64) {
+      if (!body || typeof body.audioBase64 !== 'string' || !body.audioBase64.trim()) {
         return reply.code(400).send({ error: '缺少音频数据 audioBase64' });
       }
       const provider: AsrProviderId =
@@ -639,6 +678,7 @@ async function main() {
       }
       const res = await wsManager.renameWorkspace(id, body.name ?? '', Boolean(body.renameDir));
       if (res.oldId !== res.workspace.id) {
+        await fileService.closeWatcher(res.oldId);
         turnLog.migrateWorkspaceId(res.oldId, res.workspace.id);
       }
       return res;
@@ -657,6 +697,7 @@ async function main() {
       for (const s of turnLog.listSessions(id)) {
         runtimes.getOptional(s.runtimeId)?.closeSessionProcess(s.id);
       }
+      await fileService.closeWatcher(id);
       const res = wsManager.deleteWorkspace(id, purgeDisk);
       if (purgeDisk) {
         turnLog.deleteSessionsByWorkspace(id);
@@ -876,10 +917,14 @@ async function main() {
       filenameOverride?: string;
       titleOverride?: string;
     };
+    const safeFilename = (raw?: string) => {
+      const base = path.basename((raw ?? '').trim()).replace(/[^\w.\-\u4e00-\u9fa5]/g, '_');
+      return base && base !== '.' && base !== '..' ? base : `kalicode_sessions_${Date.now()}.md`;
+    };
     const exp = body.markdownOverride
       ? {
           title: body.titleOverride || 'KaliCode 会话汇总',
-          filename: body.filenameOverride || `kalicode_sessions_${Date.now()}.md`,
+          filename: safeFilename(body.filenameOverride),
           markdown: body.markdownOverride,
         }
       : formatSessionMarkdown(id, Boolean(body.includeTools));
@@ -889,49 +934,55 @@ async function main() {
     const bridgeHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
     const mode = body.mode ?? 'system-file';
 
-    if (mode === 'system-text') {
-      const resp = await fetch('http://127.0.0.1:8790/share', {
+    try {
+      if (mode === 'system-text') {
+        const resp = await fetch('http://127.0.0.1:8790/share', {
+          method: 'POST',
+          headers: bridgeHeaders,
+          body: JSON.stringify({ subject: exp.title, text: exp.markdown, mimeType: 'text/plain' }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        const json = (await resp.json()) as Record<string, unknown>;
+        return { ok: resp.ok, mode, result: json };
+      }
+
+      // Write Markdown file to /sdcard/Download/KaliCode/sessions/<filename>
+      const writeResp = await fetch('http://127.0.0.1:8790/storage/write', {
         method: 'POST',
         headers: bridgeHeaders,
-        body: JSON.stringify({ subject: exp.title, text: exp.markdown, mimeType: 'text/plain' }),
+        body: JSON.stringify({
+          destPath: `sessions/${exp.filename}`,
+          text: exp.markdown,
+          scanMedia: true,
+        }),
         signal: AbortSignal.timeout(10_000),
       });
-      const json = (await resp.json()) as Record<string, unknown>;
-      return { ok: resp.ok, mode, result: json };
-    }
+      const written = (await writeResp.json()) as { ok?: boolean; path?: string; error?: string };
+      if (!writeResp.ok || !written.path) {
+        return reply.code(502).send({ error: written.error || '写入手机存储失败，请检查 Android Bridge' });
+      }
 
-    // Write Markdown file to /sdcard/Download/KaliCode/sessions/<filename>
-    const writeResp = await fetch('http://127.0.0.1:8790/storage/write', {
-      method: 'POST',
-      headers: bridgeHeaders,
-      body: JSON.stringify({
-        destPath: `sessions/${exp.filename}`,
-        text: exp.markdown,
-        scanMedia: true,
-      }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    const written = (await writeResp.json()) as { ok?: boolean; path?: string; error?: string };
-    if (!writeResp.ok || !written.path) {
-      return reply.code(502).send({ error: written.error || '写入手机存储失败，请检查 Android Bridge' });
-    }
+      if (mode === 'save-sdcard') {
+        return { ok: true, mode, path: written.path, filename: exp.filename };
+      }
 
-    if (mode === 'save-sdcard') {
-      return { ok: true, mode, path: written.path, filename: exp.filename };
+      const shareResp = await fetch('http://127.0.0.1:8790/share', {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({
+          subject: exp.title,
+          filePath: written.path,
+          mimeType: 'text/markdown',
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const shareJson = (await shareResp.json()) as Record<string, unknown>;
+      return { ok: shareResp.ok, mode, path: written.path, result: shareJson };
+    } catch (err) {
+      return reply.code(502).send({
+        error: `Android Bridge 调用失败：${err instanceof Error ? err.message : String(err)}`,
+      });
     }
-
-    const shareResp = await fetch('http://127.0.0.1:8790/share', {
-      method: 'POST',
-      headers: bridgeHeaders,
-      body: JSON.stringify({
-        subject: exp.title,
-        filePath: written.path,
-        mimeType: 'text/markdown',
-      }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    const shareJson = (await shareResp.json()) as Record<string, unknown>;
-    return { ok: shareResp.ok, mode, path: written.path, result: shareJson };
   });
 
   app.get('/api/sessions/:id/events', async (req, reply) => {
@@ -939,7 +990,8 @@ async function main() {
     const { lastSeq } = req.query as { lastSeq?: string };
     const session = turnLog.getSession(id);
     if (!session) return reply.code(404).send({ error: '会话不存在' });
-    return { session, events: turnLog.replaySince(id, Number(lastSeq ?? 0)) };
+    const parsedSeq = Number(lastSeq ?? 0);
+    return { session, events: turnLog.replaySince(id, Number.isFinite(parsedSeq) && parsedSeq >= 0 ? parsedSeq : 0) };
   });
 
   app.post('/api/sessions/:id/messages', async (req, reply) => {
@@ -1415,15 +1467,24 @@ async function main() {
 
   // --- Targets, Debug Proxy & Feedback ---
   app.get('/api/targets', async () => {
-    const workspaces = await wsManager.listWorkspaces();
+    const workspaces = wsManager.listWorkspacesLight();
     const ignore = new Set([cfg.port, cfg.debugProxyPort, cfg.asrWorkerPort, 8790, 8791]);
     const targets = await targetRegistry.scanNow(workspaces, ignore);
     return { targets, debugProxy: debugProxy.getStatus() };
   });
 
-  app.post('/api/debug-proxy', async (req) => {
-    const body = req.body as { targetPort: number | null };
-    return debugProxy.setTarget(body.targetPort);
+  app.post('/api/debug-proxy', async (req, reply) => {
+    const body = (req.body ?? {}) as { targetPort?: number | null };
+    const port = body.targetPort;
+    const forbidden = new Set([cfg.port, cfg.debugProxyPort, cfg.asrWorkerPort, 8790, 8791]);
+    if (port !== null && port !== undefined) {
+      const p = Number(port);
+      if (!Number.isInteger(p) || p < 1024 || p > 65535 || forbidden.has(p)) {
+        return reply.code(400).send({ error: '无效或受保护的目标端口' });
+      }
+      return debugProxy.setTarget(p);
+    }
+    return debugProxy.setTarget(null);
   });
 
   app.get('/api/feedback', async (req) => {
@@ -1439,9 +1500,9 @@ async function main() {
       content?: string;
       workspaceId?: string;
     } | undefined) ?? {};
-    const content = typeof body.content === 'string' ? body.content : '';
-    const title = typeof body.title === 'string' && body.title.trim() ? body.title : '外部反馈';
-    const summary = typeof body.summary === 'string' ? body.summary : content.slice(0, 120);
+    const content = typeof body.content === 'string' ? body.content.slice(0, 16 * 1024) : '';
+    const title = typeof body.title === 'string' && body.title.trim() ? body.title.slice(0, 200) : '外部反馈';
+    const summary = typeof body.summary === 'string' ? body.summary.slice(0, 300) : content.slice(0, 120);
     const item = feedbackBus.push({
       source: typeof body.source === 'string' ? body.source : 'manual',
       title,
@@ -1474,9 +1535,48 @@ async function main() {
     sessions: Set<string>;
     workspaces: Set<string>;
     ptys: Set<string>;
+    alive: boolean;
   }
   const clients = new Set<ClientConn>();
-  const wss = new WebSocketServer({ server: app.server, path: '/ws' });
+  const wss = new WebSocketServer({ server: app.server, path: '/ws', maxPayload: 4 * 1024 * 1024 });
+  const MAX_GLOBAL_PTYS = 4;
+  const ignorePorts = new Set([cfg.port, cfg.debugProxyPort, cfg.asrWorkerPort, 8790, 8791]);
+
+  let processesBroadcastInFlight = false;
+  let processesBroadcastDirty = false;
+  const broadcastProcessesCoalesced = () => {
+    if (processesBroadcastInFlight) {
+      processesBroadcastDirty = true;
+      return;
+    }
+    processesBroadcastInFlight = true;
+    void collectAllProcesses()
+      .then((processes) => broadcast({ type: 'processes_updated', processes }))
+      .catch(() => {})
+      .finally(() => {
+        processesBroadcastInFlight = false;
+        if (processesBroadcastDirty) {
+          processesBroadcastDirty = false;
+          broadcastProcessesCoalesced();
+        }
+      });
+  };
+
+  const wsHeartbeat = setInterval(() => {
+    for (const c of clients) {
+      if (!c.alive) {
+        c.ws.terminate();
+        continue;
+      }
+      c.alive = false;
+      try {
+        c.ws.ping();
+      } catch {
+        c.ws.terminate();
+      }
+    }
+  }, 30_000);
+  wsHeartbeat.unref?.();
 
   const sendMsg = (ws: WebSocket, msg: WsServerMessage) => {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
@@ -1486,7 +1586,7 @@ async function main() {
     for (const c of clients) sendMsg(c.ws, msg);
   }
 
-  wss.on('connection', async (ws, req) => {
+  wss.on('connection', (ws, req) => {
     const origin = req.headers.origin;
     if (origin) {
       let sameOrigin = false;
@@ -1501,19 +1601,25 @@ async function main() {
       }
     }
     const url = new URL(req.url ?? '/ws', `http://127.0.0.1:${cfg.port}`);
-    const token = url.searchParams.get('token');
-    if (token !== store.get().token) {
+    const token = url.searchParams.get('token') ?? '';
+    const expected = store.get().token;
+    const a = Buffer.from(token, 'utf-8');
+    const b = Buffer.from(expected, 'utf-8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       ws.close(4001, 'Unauthorized');
       return;
     }
 
-    const conn: ClientConn = { ws, sessions: new Set(), workspaces: new Set(), ptys: new Set() };
+    const conn: ClientConn = { ws, sessions: new Set(), workspaces: new Set(), ptys: new Set(), alive: true };
     clients.add(conn);
 
-    sendMsg(ws, { type: 'targets_updated', targets: targetRegistry.getLastTargets() });
-    sendMsg(ws, { type: 'processes_updated', processes: await collectAllProcesses() });
+    // Attach listeners synchronously BEFORE any await so early messages & disconnects never drop/leak
+    ws.on('pong', () => {
+      conn.alive = true;
+    });
 
     ws.on('message', (raw) => {
+      conn.alive = true;
       let msg: WsClientMessage;
       try {
         msg = JSON.parse(raw.toString('utf-8')) as WsClientMessage;
@@ -1548,6 +1654,10 @@ async function main() {
           sendMsg(ws, { type: 'error', message: '工作区不存在或不符合策略' });
           return;
         }
+        if (terminalBridge.listProcesses().length >= MAX_GLOBAL_PTYS) {
+          sendMsg(ws, { type: 'error', message: `终端数量已达上限 (${MAX_GLOBAL_PTYS})` });
+          return;
+        }
         const ptyId = terminalBridge.open({
           workspaceId: w.id,
           cwd: w.path,
@@ -1557,19 +1667,19 @@ async function main() {
           onExit: (code) => {
             conn.ptys.delete(ptyId);
             sendMsg(ws, { type: 'pty_exit', ptyId, code });
-            void collectAllProcesses().then((processes) => broadcast({ type: 'processes_updated', processes }));
+            broadcastProcessesCoalesced();
           },
         });
         conn.ptys.add(ptyId);
         sendMsg(ws, { type: 'pty_opened', ptyId, workspaceId: w.id });
-        void collectAllProcesses().then((processes) => broadcast({ type: 'processes_updated', processes }));
+        broadcastProcessesCoalesced();
       } else if (msg.type === 'pty_input') {
         if (conn.ptys.has(msg.ptyId)) terminalBridge.write(msg.ptyId, msg.data);
       } else if (msg.type === 'pty_close') {
         if (conn.ptys.has(msg.ptyId)) {
           conn.ptys.delete(msg.ptyId);
           terminalBridge.close(msg.ptyId);
-          void collectAllProcesses().then((processes) => broadcast({ type: 'processes_updated', processes }));
+          broadcastProcessesCoalesced();
         }
       }
     });
@@ -1581,6 +1691,16 @@ async function main() {
         for (const rt of runtimes.allRuntimes()) rt.setClientForeground(false);
       }
     });
+
+    sendMsg(ws, { type: 'targets_updated', targets: targetRegistry.getLastTargets() });
+    if (clients.size === 1) {
+      void targetRegistry.scanNow(wsManager.listWorkspacesLight(), ignorePorts).catch(() => {});
+    }
+    void collectAllProcesses()
+      .then((processes) => {
+        if (ws.readyState === ws.OPEN) sendMsg(ws, { type: 'processes_updated', processes });
+      })
+      .catch(() => {});
   });
 
   turnLog.onEvent((event) => {
@@ -1597,20 +1717,21 @@ async function main() {
     }
   });
 
-  claudeRuntime.onProcessesChanged(async () => {
-    broadcast({ type: 'processes_updated', processes: await collectAllProcesses() });
-  });
+  for (const rt of runtimes.allRuntimes()) {
+    rt.onProcessesChanged(() => {
+      broadcastProcessesCoalesced();
+    });
+    rt.onStreamDelta((ev) => {
+      for (const c of clients) {
+        if (c.sessions.has(ev.sessionId)) {
+          sendMsg(c.ws, { type: 'stream_delta', sessionId: ev.sessionId, kind: ev.kind, delta: ev.delta });
+        }
+      }
+    });
+  }
 
   claudeRuntime.onSlashCommandsChanged((commands) => {
     broadcast({ type: 'slash_commands_updated', commands });
-  });
-
-  claudeRuntime.onStreamDelta((ev) => {
-    for (const c of clients) {
-      if (c.sessions.has(ev.sessionId)) {
-        sendMsg(c.ws, { type: 'stream_delta', sessionId: ev.sessionId, kind: ev.kind, delta: ev.delta });
-      }
-    }
   });
 
   claudeRuntime.onPermissionRequest((request) => {
@@ -1643,16 +1764,25 @@ async function main() {
   targetRegistry.onTargetsUpdated((targets) => broadcast({ type: 'targets_updated', targets }));
   feedbackBus.onFeedback((item) => broadcast({ type: 'feedback_received', item }));
 
-  const ignorePorts = new Set([cfg.port, cfg.debugProxyPort, cfg.asrWorkerPort, 8790, 8791]);
-  targetRegistry.startPolling(() => wsManager.listWorkspaces(), ignorePorts, 4000);
+  // Pause background scanning when no client is connected & never fork git in background polling
+  targetRegistry.startPolling(() => wsManager.listWorkspacesLight(), ignorePorts, 4000, () => clients.size > 0);
 
   console.log(
     `[KaliCode Daemon v0.2] Listening on http://${cfg.bindHost}:${cfg.port} (user=${os.userInfo().username}, uid=${typeof process.getuid === 'function' ? process.getuid() : -1}, asrInstalled=${asrManager.isInstalled()})`
   );
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const hardExit = setTimeout(() => process.exit(0), 5000);
+    hardExit.unref?.();
+    clearInterval(wsHeartbeat);
     targetRegistry.stopPolling();
+    for (const c of clients) c.ws.terminate();
+    wss.close();
     runtimes.shutdownAll();
+    turnLog.flushIndex();
     await asrManager.stopWorker();
     terminalBridge.closeAll();
     await debugProxy.stop();

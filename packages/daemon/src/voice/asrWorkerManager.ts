@@ -43,6 +43,7 @@ export class AsrWorkerManager {
     if (!fs.existsSync(this.workerScript)) return false;
 
     const cfg = this.store.get();
+    const stderrBuf: string[] = [];
     const proc = spawn('python3', [this.workerScript], {
       env: {
         ...process.env,
@@ -51,21 +52,30 @@ export class AsrWorkerManager {
         ASR_WORKER_PORT: String(cfg.asrWorkerPort),
         ASR_IDLE_TTL_SEC: String(cfg.asrIdleTtlSec),
       },
-      stdio: 'ignore',
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      stderrBuf.push(chunk.toString('utf-8'));
+      if (stderrBuf.length > 20) stderrBuf.shift();
     });
     this.proc = proc;
     this.startedAt = Date.now();
     let spawnFailed = false;
-    proc.on('error', () => {
+    proc.on('error', (err) => {
       spawnFailed = true;
+      console.error('[ASR] spawn error:', err.message);
       if (this.proc === proc) this.proc = null;
     });
-    proc.on('close', () => {
+    proc.on('close', (code) => {
+      if (code && code !== 0 && stderrBuf.length > 0) {
+        console.error(`[ASR] exited code=${code}:`, stderrBuf.join('').slice(-500));
+      }
       if (this.proc === proc) this.proc = null;
     });
 
-    for (let i = 0; i < 20; i++) {
-      await new Promise((r) => setTimeout(r, 200));
+    // Wait up to 15s for cold Python + numpy/sherpa-onnx import on mobile flash
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 250));
       if (await this.probeHealth()) return true;
       if (spawnFailed) return false;
     }
@@ -134,13 +144,21 @@ export class AsrWorkerManager {
       body: JSON.stringify({ audioBase64 }),
       signal: AbortSignal.timeout(45000),
     });
-    const json = (await resp.json()) as {
+    const raw = await resp.text();
+    let json: {
       text?: string;
       durationSec?: number;
       elapsedMs?: number;
       rssMb?: number;
       error?: string;
-    };
+    } = {};
+    try {
+      json = JSON.parse(raw) as typeof json;
+    } catch {
+      if (!resp.ok) {
+        throw new Error(`ASR 转写失败 (HTTP ${resp.status}): ${raw.slice(0, 120)}`);
+      }
+    }
     if (!resp.ok) {
       throw new Error(json.error ?? `ASR 转写失败 (HTTP ${resp.status})`);
     }
@@ -183,7 +201,21 @@ export class AsrWorkerManager {
     this.proc = null;
     if (proc && proc.exitCode === null) {
       try {
-        proc.kill('SIGTERM');
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            try {
+              if (proc.exitCode === null) proc.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+            resolve();
+          }, 2000);
+          proc.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          proc.kill('SIGTERM');
+        });
         return;
       } catch {
         // fall through to probe/kill by pid

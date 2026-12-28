@@ -235,7 +235,16 @@ export class ConfigStore {
   }
 
   private saveSync(cfg: DaemonConfig): void {
-    fs.writeFileSync(this.configPath, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    const tmpPath = `${this.configPath}.tmp`;
+    const payload = JSON.stringify(cfg, null, 2);
+    const fd = fs.openSync(tmpPath, 'w', 0o600);
+    try {
+      fs.writeFileSync(fd, payload, 'utf-8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, this.configPath);
     try {
       fs.chmodSync(this.configPath, 0o600);
     } catch {
@@ -259,16 +268,25 @@ export class ConfigStore {
   }
 
   update(patch: Partial<DaemonConfig>): DaemonConfig {
-    const nextVp = patch.voicePostProcess
-      ? {
-          ...this.config.voicePostProcess,
-          ...patch.voicePostProcess,
-          apiKey:
-            patch.voicePostProcess.apiKey !== undefined
-              ? patch.voicePostProcess.apiKey
-              : this.config.voicePostProcess.apiKey,
-        }
-      : this.config.voicePostProcess;
+    const curVp = this.config.voicePostProcess;
+    let nextVp = curVp;
+    if (patch.voicePostProcess) {
+      const pVp = patch.voicePostProcess;
+      const nextProvider = pVp.provider ?? curVp.provider;
+      const nextBaseUrl = pVp.baseUrl ?? curVp.baseUrl;
+      const endpointChanged = nextProvider !== curVp.provider || nextBaseUrl !== curVp.baseUrl;
+      const nextApiKey =
+        pVp.apiKey !== undefined
+          ? pVp.apiKey
+          : endpointChanged
+            ? ''
+            : curVp.apiKey;
+      nextVp = {
+        ...curVp,
+        ...pVp,
+        apiKey: nextApiKey,
+      };
+    }
     this.config = {
       ...this.config,
       ...patch,
@@ -288,19 +306,25 @@ export class ConfigStore {
     return this.config;
   }
 
+  private claudeSettingsCache: { mtimeMs: number; env: Record<string, string> } | null = null;
+
   getClaudeSettingsEnv(): Record<string, string> {
     const claudeSettingsPath = path.join(os.homedir(), '.claude', 'settings.json');
     try {
-      if (fs.existsSync(claudeSettingsPath)) {
-        const parsed = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf-8')) as {
-          env?: Record<string, string>;
-        };
-        return parsed.env ?? {};
+      const st = fs.statSync(claudeSettingsPath);
+      if (this.claudeSettingsCache && this.claudeSettingsCache.mtimeMs === st.mtimeMs) {
+        return this.claudeSettingsCache.env;
       }
+      const parsed = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf-8')) as {
+        env?: Record<string, string>;
+      };
+      const env = parsed.env ?? {};
+      this.claudeSettingsCache = { mtimeMs: st.mtimeMs, env };
+      return env;
     } catch {
-      // ignore
+      this.claudeSettingsCache = null;
+      return {};
     }
-    return {};
   }
 
   getModelProfile(id?: string): ModelProfile {

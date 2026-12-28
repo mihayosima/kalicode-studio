@@ -27,6 +27,10 @@ export class TurnLogStore {
   private eventCache: Map<string, TurnEvent[]> = new Map();
   private listeners: Set<(ev: TurnEvent) => void> = new Set();
   private sessionListeners: Set<(s: SessionRecord) => void> = new Set();
+  private indexFlushTimer?: NodeJS.Timeout;
+  private indexDirty = false;
+  private static readonly MAX_CACHED_SESSIONS = 16;
+  private static readonly MAX_EVENTS_PER_SESSION = 2000;
 
   constructor(dataDir: string) {
     this.sessionsDir = path.join(dataDir, 'sessions');
@@ -64,8 +68,47 @@ export class TurnLogStore {
   }
 
   private saveIndex(): void {
+    if (this.indexFlushTimer) {
+      clearTimeout(this.indexFlushTimer);
+      this.indexFlushTimer = undefined;
+    }
+    this.indexDirty = false;
     const arr = Array.from(this.sessions.values());
-    fs.writeFileSync(this.indexPath, JSON.stringify(arr, null, 2), { mode: 0o600 });
+    const tmpPath = `${this.indexPath}.tmp`;
+    const payload = JSON.stringify(arr);
+    const fd = fs.openSync(tmpPath, 'w', 0o600);
+    try {
+      fs.writeFileSync(fd, payload, 'utf-8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, this.indexPath);
+  }
+
+  private scheduleSaveIndex(): void {
+    this.indexDirty = true;
+    if (this.indexFlushTimer) return;
+    this.indexFlushTimer = setTimeout(() => {
+      this.indexFlushTimer = undefined;
+      if (this.indexDirty) {
+        try {
+          this.saveIndex();
+        } catch {
+          // keep dirty so next write retries
+        }
+      }
+    }, 500);
+  }
+
+  flushIndex(): void {
+    if (this.indexFlushTimer) {
+      clearTimeout(this.indexFlushTimer);
+      this.indexFlushTimer = undefined;
+    }
+    if (this.indexDirty) {
+      this.saveIndex();
+    }
   }
 
   private getEventFilePath(sessionId: string): string {
@@ -216,21 +259,29 @@ export class TurnLogStore {
     const filePath = this.getEventFilePath(sessionId);
     fs.appendFileSync(filePath, JSON.stringify(ev) + '\n', 'utf-8');
     cached.push(ev);
-    if (cached.length > 2000) cached.shift();
+    if (cached.length > TurnLogStore.MAX_EVENTS_PER_SESSION) cached.shift();
 
-    this.saveIndex();
+    this.scheduleSaveIndex();
     for (const cb of this.listeners) cb(ev);
     return ev;
   }
 
   private loadEvents(sessionId: string): TurnEvent[] {
     const existing = this.eventCache.get(sessionId);
-    if (existing) return existing;
+    if (existing) {
+      // Refresh LRU insertion order
+      this.eventCache.delete(sessionId);
+      this.eventCache.set(sessionId, existing);
+      return existing;
+    }
     const filePath = path.join(this.sessionsDir, sessionId, 'events.jsonl');
     const events: TurnEvent[] = [];
     if (fs.existsSync(filePath)) {
       const raw = fs.readFileSync(filePath, 'utf-8');
-      for (const line of raw.split('\n')) {
+      const lines = raw.split('\n');
+      const start = Math.max(0, lines.length - TurnLogStore.MAX_EVENTS_PER_SESSION - 1);
+      for (let i = start; i < lines.length; i++) {
+        const line = lines[i];
         if (!line.trim()) continue;
         try {
           events.push(JSON.parse(line) as TurnEvent);
@@ -238,6 +289,10 @@ export class TurnLogStore {
           // skip malformed line
         }
       }
+    }
+    if (this.eventCache.size >= TurnLogStore.MAX_CACHED_SESSIONS) {
+      const oldestKey = this.eventCache.keys().next().value;
+      if (oldestKey) this.eventCache.delete(oldestKey);
     }
     this.eventCache.set(sessionId, events);
     return events;

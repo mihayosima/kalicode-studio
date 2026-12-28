@@ -66,12 +66,21 @@ const ARTIFACT_EXT_MAP: Record<string, { kind: DetectedTarget['kind']; labelPref
 
 export class ArtifactTargetDetector implements TargetDetector {
   public readonly id = 'artifact-detector';
+  private lastScanAt = 0;
+  private cached: DetectedTarget[] = [];
+  private static readonly MIN_SCAN_INTERVAL_MS = 30_000;
 
   async scan(workspaces: WorkspaceRecord[]): Promise<DetectedTarget[]> {
+    const now = Date.now();
+    if (this.lastScanAt > 0 && now - this.lastScanAt < ArtifactTargetDetector.MIN_SCAN_INTERVAL_MS) {
+      return this.cached;
+    }
+    this.lastScanAt = now;
     const targets: DetectedTarget[] = [];
     for (const ws of workspaces) {
       this.scanDir(ws, ws.path, 0, targets);
     }
+    this.cached = targets;
     return targets;
   }
 
@@ -150,11 +159,24 @@ export class TargetDetectorRegistry {
     return all;
   }
 
-  startPolling(getWorkspaces: () => Promise<WorkspaceRecord[]>, ignorePorts: Set<number>, intervalMs = 4000): void {
+  startPolling(
+    getWorkspaces: () => Promise<WorkspaceRecord[]> | WorkspaceRecord[],
+    ignorePorts: Set<number>,
+    intervalMs = 4000,
+    shouldPoll?: () => boolean
+  ): void {
     if (this.pollTimer) return;
+    let inFlight = false;
     const tick = async () => {
-      const ws = await getWorkspaces().catch(() => []);
-      await this.scanNow(ws, ignorePorts);
+      if (inFlight) return;
+      if (shouldPoll && !shouldPoll()) return;
+      inFlight = true;
+      try {
+        const ws = await Promise.resolve(getWorkspaces()).catch(() => []);
+        await this.scanNow(ws, ignorePorts);
+      } finally {
+        inFlight = false;
+      }
     };
     void tick();
     this.pollTimer = setInterval(() => void tick(), intervalMs);

@@ -47,10 +47,12 @@ rl.on('line', async (line) => {
   try {
     req = JSON.parse(trimmed) as JsonRpcRequest;
   } catch {
+    sendJsonRpc({ id: null, error: { code: -32700, message: 'Parse error' } });
     return;
   }
 
-  const id = req.id;
+  try {
+    const id = req.id;
   if (req.method === 'initialize') {
     sendJsonRpc({
       id,
@@ -121,5 +123,11 @@ rl.on('line', async (line) => {
 
   if (id !== undefined) {
     sendJsonRpc({ id, error: { code: -32601, message: `Method not found: ${req.method}` } });
+  }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (req.id !== undefined) {
+      sendJsonRpc({ id: req.id, error: { code: -32603, message } });
+    }
   }
 });

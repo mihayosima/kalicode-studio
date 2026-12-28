@@ -36,9 +36,9 @@ public class RootShellSession {
         return t;
     });
 
-    private Process proc;
-    private BufferedWriter stdin;
-    private BufferedReader stdout;
+    private volatile Process proc;
+    private volatile BufferedWriter stdin;
+    private volatile BufferedReader stdout;
     private volatile boolean rootVerified = false;
 
     private RootShellSession() {}
@@ -59,9 +59,10 @@ public class RootShellSession {
     }
 
     private boolean isAlive() {
-        if (proc == null) return false;
+        Process p = proc;
+        if (p == null) return false;
         try {
-            proc.exitValue();
+            p.exitValue();
             return false;
         } catch (IllegalThreadStateException alive) {
             return true;
@@ -103,9 +104,19 @@ public class RootShellSession {
         final String markerPrefix = marker + ":";
 
         final Process currentProc = proc;
+        final BufferedReader currentStdout = stdout;
+        final BufferedWriter currentStdin = stdin;
         ScheduledFuture<?> killer = watchdog.schedule(() -> {
             try {
                 if (currentProc != null) currentProc.destroyForcibly();
+            } catch (Exception ignored) {
+            }
+            try {
+                if (currentStdout != null) currentStdout.close();
+            } catch (Exception ignored) {
+            }
+            try {
+                if (currentStdin != null) currentStdin.close();
             } catch (Exception ignored) {
             }
         }, Math.max(1000L, timeoutMs), TimeUnit.MILLISECONDS);

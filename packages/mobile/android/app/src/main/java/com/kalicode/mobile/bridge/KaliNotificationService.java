@@ -45,8 +45,18 @@ public class KaliNotificationService extends NotificationListenerService {
         super.onListenerDisconnected();
     }
 
+    private final java.util.Map<String, String> appLabelCache = new java.util.concurrent.ConcurrentHashMap<>();
+
     public JSONObject listActiveNotifications(String packageFilter, int limit) throws Exception {
-        StatusBarNotification[] sbns = getActiveNotifications();
+        StatusBarNotification[] sbns;
+        try {
+            sbns = getActiveNotifications();
+        } catch (SecurityException se) {
+            JSONObject err = new JSONObject();
+            err.put("ok", false);
+            err.put("error", "Notification listener permission revoked: " + se.getMessage());
+            return err;
+        }
         if (sbns == null) sbns = new StatusBarNotification[0];
         Arrays.sort(sbns, Comparator.comparingLong(StatusBarNotification::getPostTime).reversed());
 
@@ -68,12 +78,16 @@ public class KaliNotificationService extends NotificationListenerService {
             String bigText = extras != null ? charSeqToString(extras.getCharSequence(Notification.EXTRA_BIG_TEXT)) : "";
             String subText = extras != null ? charSeqToString(extras.getCharSequence(Notification.EXTRA_SUB_TEXT)) : "";
 
-            String appName = pkg;
-            try {
-                ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
-                CharSequence label = pm.getApplicationLabel(ai);
-                if (label != null) appName = label.toString();
-            } catch (Exception ignored) {
+            String appName = appLabelCache.get(pkg);
+            if (appName == null) {
+                appName = pkg;
+                try {
+                    ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+                    CharSequence label = pm.getApplicationLabel(ai);
+                    if (label != null) appName = label.toString();
+                } catch (Exception ignored) {
+                }
+                appLabelCache.put(pkg, appName);
             }
 
             JSONArray actionsArr = new JSONArray();
@@ -189,6 +203,12 @@ public class KaliNotificationService extends NotificationListenerService {
                 results.putCharSequence(ri.getResultKey(), replyText);
             }
             RemoteInput.addResultsToIntent(replyAct.getRemoteInputs(), fillIn, results);
+            if (replyAct.actionIntent == null) {
+                JSONObject err = new JSONObject();
+                err.put("ok", false);
+                err.put("error", "Reply action has no PendingIntent");
+                return err;
+            }
             replyAct.actionIntent.send(this, 0, fillIn);
 
             JSONObject o = new JSONObject();
@@ -199,6 +219,12 @@ public class KaliNotificationService extends NotificationListenerService {
 
         if ("action".equalsIgnoreCase(action)) {
             if (n != null && n.actions != null && actionIndex >= 0 && actionIndex < n.actions.length) {
+                if (n.actions[actionIndex].actionIntent == null) {
+                    JSONObject err = new JSONObject();
+                    err.put("ok", false);
+                    err.put("error", "Notification action has no PendingIntent");
+                    return err;
+                }
                 n.actions[actionIndex].actionIntent.send();
                 JSONObject o = new JSONObject();
                 o.put("ok", true);

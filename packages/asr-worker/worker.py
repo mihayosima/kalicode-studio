@@ -24,9 +24,11 @@ NUM_THREADS = int(os.environ.get("ASR_NUM_THREADS", "4"))
 
 _lock = threading.Lock()
 _infer_lock = threading.Lock()
+_loaded_event = threading.Event()
 _recognizer = None
 _last_used_at = 0.0
 _started_at = time.time()
+MAX_AUDIO_DURATION_SEC = float(os.environ.get("ASR_MAX_AUDIO_SEC", "180"))
 
 
 def get_rss_mb() -> float:
@@ -63,6 +65,7 @@ def ensure_recognizer():
             language="auto",
             debug=False,
         )
+        _loaded_event.set()
         return _recognizer
 
 
@@ -81,14 +84,26 @@ def unload_recognizer() -> bool:
                 return False
             _recognizer = None
             _last_used_at = 0.0
+            _loaded_event.clear()
             gc.collect()
             return True
 
 
 def idle_reaper_loop():
+    global _recognizer, _last_used_at
     while True:
-        time.sleep(15)
+        # Sleep indefinitely when no model is loaded (zero idle CPU wakeups on battery)
+        _loaded_event.wait()
         if IDLE_TTL_SEC <= 0:
+            time.sleep(60)
+            continue
+        with _lock:
+            if _recognizer is None or _last_used_at <= 0:
+                _loaded_event.clear()
+                continue
+            remaining = IDLE_TTL_SEC - (time.time() - _last_used_at)
+        if remaining > 0:
+            time.sleep(min(remaining, 30.0))
             continue
         with _infer_lock:
             with _lock:
@@ -96,6 +111,7 @@ def idle_reaper_loop():
                     if (time.time() - _last_used_at) >= IDLE_TTL_SEC:
                         _recognizer = None
                         _last_used_at = 0.0
+                        _loaded_event.clear()
                         gc.collect()
 
 
@@ -105,6 +121,11 @@ def decode_wav_to_float32(wav_bytes: bytes):
         channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
         nframes = wf.getnframes()
+        if sample_rate <= 0 or channels <= 0:
+            raise ValueError("Invalid WAV header")
+        est_duration = nframes / float(sample_rate)
+        if est_duration > MAX_AUDIO_DURATION_SEC:
+            raise ValueError(f"Audio too long ({est_duration:.1f}s > {MAX_AUDIO_DURATION_SEC:.0f}s)")
         raw = wf.readframes(nframes)
 
     if sampwidth == 2:
@@ -129,10 +150,11 @@ def trim_silence(samples: np.ndarray, sample_rate: int, threshold: float = 0.008
     mask = np.abs(samples) > threshold
     if not np.any(mask):
         return samples
-    indices = np.where(mask)[0]
+    first = int(np.argmax(mask))
+    last = int(len(mask) - 1 - np.argmax(mask[::-1]))
     pad = int(sample_rate * 0.15)
-    start = max(0, int(indices[0]) - pad)
-    end = min(len(samples), int(indices[-1]) + pad)
+    start = max(0, first - pad)
+    end = min(len(samples), last + pad + 1)
     return samples[start:end]
 
 
@@ -142,11 +164,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send_json(self, code: int, payload: dict):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         if self.path == "/health":

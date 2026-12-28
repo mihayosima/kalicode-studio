@@ -37,7 +37,7 @@ public class KaliAccessibilityService extends AccessibilityService {
     private static volatile String lastForegroundPackage = "";
     private static volatile String lastForegroundClass = "";
 
-    private final Map<Integer, SnapshotNode> lastSnapshot = new ConcurrentHashMap<>();
+    private volatile Map<Integer, SnapshotNode> lastSnapshot = java.util.Collections.emptyMap();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     public static class SnapshotNode {
@@ -166,10 +166,10 @@ public class KaliAccessibilityService extends AccessibilityService {
             safeRecycle(root);
         }
 
-        lastSnapshot.clear();
+        Map<Integer, SnapshotNode> nextSnapshot = new java.util.HashMap<>(collected.size());
         JSONArray nodesArr = new JSONArray();
         for (SnapshotNode sn : collected) {
-            lastSnapshot.put(sn.id, sn);
+            nextSnapshot.put(sn.id, sn);
             JSONObject n = new JSONObject();
             n.put("id", sn.id);
             n.put("cls", sn.cls);
@@ -200,6 +200,7 @@ public class KaliAccessibilityService extends AccessibilityService {
             }
             nodesArr.put(n);
         }
+        lastSnapshot = java.util.Collections.unmodifiableMap(nextSnapshot);
 
         out.put("ok", true);
         out.put("packageName", pkg);

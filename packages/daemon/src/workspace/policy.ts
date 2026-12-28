@@ -10,8 +10,15 @@ interface MountEntry {
 
 const UNSAFE_CODE_FS_TYPES = new Set(['sdcardfs', 'vfat', 'exfat', 'fat32', 'msdos', 'fuseblk']);
 
+let cachedMounts: { at: number; entries: MountEntry[] } | null = null;
+const MOUNTS_CACHE_TTL_MS = 15_000;
+
 function readMounts(): MountEntry[] {
   if (process.platform !== 'linux') return [];
+  const now = Date.now();
+  if (cachedMounts && now - cachedMounts.at < MOUNTS_CACHE_TTL_MS) {
+    return cachedMounts.entries;
+  }
   try {
     const content = fs.readFileSync('/proc/mounts', 'utf-8');
     const entries: MountEntry[] = [];
@@ -27,9 +34,10 @@ function readMounts(): MountEntry[] {
     }
     // Longest mount point first for most-specific match
     entries.sort((a, b) => b.mountPoint.length - a.mountPoint.length);
+    cachedMounts = { at: now, entries };
     return entries;
   } catch {
-    return [];
+    return cachedMounts?.entries ?? [];
   }
 }
 
@@ -142,7 +150,17 @@ export class WorkspacePolicyEngine {
       };
     }
     const inputNorm = normalizePath(rawPath.trim());
-    const { realPath, exists, symlinked } = resolveCanonicalPath(inputNorm);
+    let resolved: { realPath: string; exists: boolean; symlinked: boolean };
+    try {
+      resolved = resolveCanonicalPath(inputNorm);
+    } catch (err) {
+      return {
+        allowed: false,
+        code: 'INVALID_PATH',
+        reason: err instanceof Error ? err.message : '路径解析失败',
+      };
+    }
+    const { realPath, exists, symlinked } = resolved;
 
     if (opts?.mustExist && !exists) {
       return {
@@ -239,7 +257,7 @@ export class WorkspacePolicyEngine {
     };
   }
 
-  private findDeniedPath(realPath: string, policy: WorkspacePolicy): string | null {
+  public findDeniedPath(realPath: string, policy: WorkspacePolicy): string | null {
     for (const denied of policy.hardDeniedPaths) {
       if (!denied || !denied.trim()) continue;
       const raw = normalizePath(denied);

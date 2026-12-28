@@ -42,6 +42,10 @@ export class DeepSeekCloudAsr {
       throw new Error('未配置 DeepSeek API Key，请检查凭据或在设置中手动切换本地离线语音');
     }
 
+    const maxBase64Chars = Math.ceil((MAX_AUDIO_BYTES * 4) / 3) + 16;
+    if (audioBase64.length > maxBase64Chars) {
+      throw new Error('录音文件超过 8 MB 上限，请分段说话');
+    }
     const wavBytes = Buffer.from(audioBase64, 'base64');
     if (wavBytes.byteLength < 44) {
       throw new Error('录音音频为空或格式无效');

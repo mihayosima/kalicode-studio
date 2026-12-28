@@ -45,9 +45,13 @@ public class KaliBridgePlugin extends Plugin {
     private static volatile KaliBridgePlugin activeInstance = null;
     private static volatile JSObject pendingOpenSession = null;
 
+    private final Object pcmLock = new Object();
+    private final Object recordLifecycleLock = new Object();
+    private static final int MAX_PCM_BYTES = SAMPLE_RATE * 2 * 180; // 3 minutes max
+
     private volatile boolean isRecording = false;
     private volatile boolean isStreaming = false;
-    private AudioRecord audioRecord = null;
+    private volatile AudioRecord audioRecord = null;
     private Thread recordThread = null;
     private Thread streamThread = null;
     private ByteArrayOutputStream pcmBuffer = null;
@@ -60,9 +64,17 @@ public class KaliBridgePlugin extends Plugin {
         KaliBridgeHttpServer.ensureStarted(getContext());
     }
 
+    @Override
+    protected void handleOnDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+        super.handleOnDestroy();
+    }
+
     public static boolean dispatchHardwareBack() {
         KaliBridgePlugin inst = activeInstance;
-        if (inst == null) return false;
+        if (inst == null || !inst.hasListeners("androidBack")) return false;
         JSObject ev = new JSObject();
         ev.put("timestamp", System.currentTimeMillis());
         inst.notifyListeners("androidBack", ev);
@@ -159,11 +171,16 @@ public class KaliBridgePlugin extends Plugin {
                 try (InputStream is = proc.getInputStream()) {
                     byte[] buf = new byte[512];
                     int n;
-                    while ((n = is.read(buf)) > 0 && out.length() < 2000) {
-                        out.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                    while ((n = is.read(buf)) > 0) {
+                        if (out.length() < 2000) {
+                            out.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                        }
                     }
                 }
-                proc.waitFor();
+                boolean finished = proc.waitFor(20, java.util.concurrent.TimeUnit.SECONDS);
+                if (!finished) {
+                    proc.destroyForcibly();
+                }
                 boolean ok = isDaemonHealthy();
                 ret.put("started", ok);
                 ret.put("message", ok ? "booted via su -mm" : ("daemon not healthy: " + out.toString().trim()));
@@ -293,11 +310,16 @@ public class KaliBridgePlugin extends Plugin {
             recordThread = new Thread(() -> {
                 byte[] chunk = new byte[2048];
                 long lastEmit = 0;
-                while (isRecording && audioRecord != null) {
-                    int read = audioRecord.read(chunk, 0, chunk.length);
+                while (isRecording) {
+                    AudioRecord ar = audioRecord;
+                    if (ar == null) break;
+                    int read = ar.read(chunk, 0, chunk.length);
                     if (read > 0) {
-                        synchronized (pcmBuffer) {
-                            pcmBuffer.write(chunk, 0, read);
+                        synchronized (pcmLock) {
+                            if (pcmBuffer != null && pcmBuffer.size() < MAX_PCM_BYTES) {
+                                int allowed = Math.min(read, MAX_PCM_BYTES - pcmBuffer.size());
+                                pcmBuffer.write(chunk, 0, allowed);
+                            }
                         }
                         long now = System.currentTimeMillis();
                         if (now - lastEmit >= 65) {
@@ -325,6 +347,8 @@ public class KaliBridgePlugin extends Plugin {
             if (enableStream) {
                 streamThread = new Thread(() -> {
                     int lastSentBytes = 0;
+                    // Cap live partial window to last 15s to avoid O(N^2) copy/upload on long recordings
+                    final int maxWindowBytes = SAMPLE_RATE * 2 * 15;
                     while (isRecording && isStreaming) {
                         try {
                             Thread.sleep(820);
@@ -333,11 +357,17 @@ public class KaliBridgePlugin extends Plugin {
                         }
                         if (!isRecording || !isStreaming) break;
                         byte[] snapshot;
-                        synchronized (pcmBuffer) {
+                        synchronized (pcmLock) {
                             if (pcmBuffer == null || pcmBuffer.size() < SAMPLE_RATE) continue; // wait >= 0.5s audio
                             if (pcmBuffer.size() == lastSentBytes) continue;
-                            snapshot = pcmBuffer.toByteArray();
-                            lastSentBytes = snapshot.length;
+                            byte[] all = pcmBuffer.toByteArray();
+                            lastSentBytes = all.length;
+                            if (all.length > maxWindowBytes) {
+                                snapshot = new byte[maxWindowBytes];
+                                System.arraycopy(all, all.length - maxWindowBytes, snapshot, 0, maxWindowBytes);
+                            } else {
+                                snapshot = all;
+                            }
                         }
                         String partial = transcribeSnapshotLocal(snapshot);
                         if (isRecording && partial != null && !partial.isEmpty()) {
@@ -357,15 +387,22 @@ public class KaliBridgePlugin extends Plugin {
         } catch (Exception e) {
             isRecording = false;
             isStreaming = false;
+            AudioRecord ar = audioRecord;
+            audioRecord = null;
+            if (ar != null) {
+                try { ar.stop(); } catch (Exception ignored) {}
+                try { ar.release(); } catch (Exception ignored) {}
+            }
             call.reject("启动录音异常: " + e.getMessage());
         }
     }
 
     private String transcribeSnapshotLocal(byte[] pcm) {
+        HttpURLConnection conn = null;
         try {
             byte[] wav = wrapPcmAsWav(pcm, SAMPLE_RATE, 1, 16);
             URL url = new URL("http://127.0.0.1:8789/transcribe");
-            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn = (HttpURLConnection) url.openConnection();
             conn.setConnectTimeout(1500);
             conn.setReadTimeout(4000);
             conn.setRequestMethod("POST");
@@ -382,35 +419,42 @@ public class KaliBridgePlugin extends Plugin {
                     while ((n = is.read(tmp)) > 0) respBuf.write(tmp, 0, n);
                 }
                 JSONObject json = new JSONObject(respBuf.toString(StandardCharsets.UTF_8.name()));
-                conn.disconnect();
                 return json.optString("text", "").trim();
             }
-            conn.disconnect();
         } catch (Exception ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
         }
         return null;
     }
 
     @PluginMethod
     public void cancelRecording(PluginCall call) {
-        isRecording = false;
-        isStreaming = false;
-        try {
-            if (audioRecord != null) {
-                audioRecord.stop();
-                audioRecord.release();
+        synchronized (recordLifecycleLock) {
+            isRecording = false;
+            isStreaming = false;
+            try {
+                if (streamThread != null) {
+                    streamThread.interrupt();
+                    streamThread = null;
+                }
+                AudioRecord ar = audioRecord;
+                if (ar != null) {
+                    try { ar.stop(); } catch (Exception ignored) {}
+                }
+                if (recordThread != null) {
+                    recordThread.join(600);
+                    recordThread = null;
+                }
+                if (ar != null) {
+                    try { ar.release(); } catch (Exception ignored) {}
+                }
                 audioRecord = null;
+                synchronized (pcmLock) {
+                    pcmBuffer = null;
+                }
+            } catch (Exception ignored) {
             }
-            if (recordThread != null) {
-                recordThread.join(400);
-                recordThread = null;
-            }
-            if (streamThread != null) {
-                streamThread.interrupt();
-                streamThread = null;
-            }
-            pcmBuffer = null;
-        } catch (Exception ignored) {
         }
         JSObject ret = new JSObject();
         ret.put("cancelled", true);
@@ -419,32 +463,43 @@ public class KaliBridgePlugin extends Plugin {
 
     @PluginMethod
     public void stopRecording(PluginCall call) {
-        if (!isRecording) {
-            call.reject("当前未在录音");
-            return;
-        }
-        isRecording = false;
-        isStreaming = false;
-        long durationMs = System.currentTimeMillis() - recordStartMs;
-        try {
-            if (audioRecord != null) {
-                audioRecord.stop();
-                audioRecord.release();
+        byte[] pcm;
+        long durationMs;
+        synchronized (recordLifecycleLock) {
+            if (!isRecording) {
+                call.reject("当前未在录音");
+                return;
+            }
+            isRecording = false;
+            isStreaming = false;
+            durationMs = System.currentTimeMillis() - recordStartMs;
+            try {
+                if (streamThread != null) {
+                    streamThread.interrupt();
+                    streamThread = null;
+                }
+                AudioRecord ar = audioRecord;
+                if (ar != null) {
+                    try { ar.stop(); } catch (Exception ignored) {}
+                }
+                if (recordThread != null) {
+                    recordThread.join(800);
+                    recordThread = null;
+                }
+                if (ar != null) {
+                    try { ar.release(); } catch (Exception ignored) {}
+                }
                 audioRecord = null;
+                synchronized (pcmLock) {
+                    pcm = pcmBuffer != null ? pcmBuffer.toByteArray() : new byte[0];
+                    pcmBuffer = null;
+                }
+            } catch (Exception e) {
+                call.reject("停止录音失败: " + e.getMessage());
+                return;
             }
-            if (recordThread != null) {
-                recordThread.join(600);
-                recordThread = null;
-            }
-            if (streamThread != null) {
-                streamThread.interrupt();
-                streamThread = null;
-            }
-            byte[] pcm;
-            synchronized (pcmBuffer) {
-                pcm = pcmBuffer.toByteArray();
-            }
-            pcmBuffer = null;
+        }
+        try {
             byte[] wav = wrapPcmAsWav(pcm, SAMPLE_RATE, 1, 16);
             String b64 = Base64.encodeToString(wav, Base64.NO_WRAP);
             JSObject ret = new JSObject();

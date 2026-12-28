@@ -30,7 +30,7 @@ if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 Pop-Location
 
 # Ensure local.properties points to portable SDK
-$sdkEscaped = ($tc + "\sdk") -replace "\\", "\\"
+$sdkEscaped = ($tc + "\sdk") -replace "\\", "/"
 "sdk.dir=$sdkEscaped" | Set-Content -Encoding ASCII (Join-Path $androidDir "local.properties")
 
 Write-Host "=== 2. Build Android Debug APK (Gradle) ==="
@@ -54,4 +54,5 @@ if (!$SkipInstall) {
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   Write-Host "=== 4. Launching KaliCode on OnePlus 7 Pro ==="
   & $AdbPath shell am start -n com.kalicode.mobile/.MainActivity
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }

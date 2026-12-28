@@ -224,7 +224,23 @@ class UnifiedPlatformBridge implements PlatformBridge {
 
   async copyText(text: string): Promise<void> {
     if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch {
+        // fallback below for HTTP/non-focused WebView contexts
+      }
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+    } finally {
+      document.body.removeChild(ta);
     }
   }
 
@@ -426,11 +442,15 @@ class UnifiedPlatformBridge implements PlatformBridge {
     localStorage.setItem(KEYS.activeHost, id);
   }
 
+  private prefsCache: ClientPreferences | null = null;
+
   loadPreferences(): ClientPreferences {
+    if (this.prefsCache) return this.prefsCache;
     try {
       const raw = localStorage.getItem(KEYS.prefs);
       if (raw) {
-        return { ...DEFAULT_PREFS, ...(JSON.parse(raw) as Partial<ClientPreferences>) };
+        this.prefsCache = { ...DEFAULT_PREFS, ...(JSON.parse(raw) as Partial<ClientPreferences>) };
+        return this.prefsCache;
       }
       // Migrate user settings from v3/v2 while switching voice defaults to end-to-end DeepSeek Cloud ASR
       const legacy = localStorage.getItem(KEYS.legacyPrefsV3) ?? localStorage.getItem(KEYS.legacyPrefsV2);
@@ -454,11 +474,17 @@ class UnifiedPlatformBridge implements PlatformBridge {
     } catch {
       // ignore
     }
-    return DEFAULT_PREFS;
+    this.prefsCache = DEFAULT_PREFS;
+    return this.prefsCache;
   }
 
   savePreferences(prefs: ClientPreferences): void {
-    localStorage.setItem(KEYS.prefs, JSON.stringify(prefs));
+    this.prefsCache = prefs;
+    try {
+      localStorage.setItem(KEYS.prefs, JSON.stringify(prefs));
+    } catch {
+      // ignore quota errors
+    }
   }
 
   loadSessionLastSeq(sessionId: string): number {
@@ -494,10 +520,10 @@ export function applyTheme(theme: ClientPreferences['theme'], fullscreenImmersiv
 }
 
 export const MODE_LABELS: Record<string, { label: string; desc: string }> = {
-  acceptEdits: { label: '智能编辑', desc: '自动应用代码修改，适合日常开发' },
-  bypassPermissions: { label: '全自动', desc: '免确认执行全部操作（受隔离目录保护）' },
-  plan: { label: '仅规划', desc: '只读分析并给出方案，不改文件' },
-  auto: { label: '自动判定', desc: '由助手按风险动态判定' },
-  manual: { label: '手动确认', desc: '敏感步骤需要确认' },
-  dontAsk: { label: '静默限制', desc: '仅执行基础读操作' },
+  acceptEdits: { label: '编辑模式', desc: '直接应用代码改动' },
+  bypassPermissions: { label: '免确认', desc: '自动执行所有操作' },
+  plan: { label: '规划', desc: '只读分析，不改文件' },
+  auto: { label: '自动', desc: '按风险决定是否确认' },
+  manual: { label: '手动', desc: '操作前逐项确认' },
+  dontAsk: { label: '受限', desc: '仅允许基础读取' },
 };

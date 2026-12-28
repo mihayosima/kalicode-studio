@@ -58,6 +58,20 @@ export class WorkspaceManager {
     return this.policyEngine.validatePath(rawPath, this.getPolicy(), opts);
   }
 
+  /** Lightweight workspace list without spawning git subprocesses (for background target scanning). */
+  listWorkspacesLight(): WorkspaceRecord[] {
+    const cfg = this.store.get();
+    const policy = cfg.workspacePolicy;
+    const result: WorkspaceRecord[] = [];
+    for (const ws of Object.values(cfg.workspaces)) {
+      if (ws.kind === 'quick-chat') continue;
+      const check = this.policyEngine.validatePath(ws.path, policy, { mustExist: true, kind: ws.kind });
+      if (!check.allowed) continue;
+      result.push(ws);
+    }
+    return result;
+  }
+
   async listWorkspaces(): Promise<WorkspaceRecord[]> {
     const cfg = this.store.get();
     const policy = cfg.workspacePolicy;
@@ -74,7 +88,7 @@ export class WorkspaceManager {
         continue;
       }
       for (const entry of entries) {
-        if (entry.name.startsWith('.')) continue;
+        if (entry.name.startsWith('.') || entry.name === 'quick-code') continue;
         if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
         const full = path.join(root, entry.name);
         const check = this.policyEngine.validatePath(full, policy, { mustExist: true, kind: 'code' });
@@ -171,6 +185,35 @@ export class WorkspaceManager {
     return record;
   }
 
+  async createQuickCodeWorkspace(defaultRuntime = 'claude-code'): Promise<WorkspaceRecord> {
+    const policy = this.getPolicy();
+    const baseRoot = policy.allowedRoots[0];
+    const quickRoot = path.join(baseRoot, 'quick-code');
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    const suffix = crypto.randomBytes(2).toString('hex');
+    const folderName = `${stamp}-${suffix}`;
+    const targetPath = path.join(quickRoot, folderName);
+
+    const check = this.policyEngine.validatePath(targetPath, policy, { mustExist: false, kind: 'code' });
+    if (!check.allowed || !check.realPath) {
+      throw new Error(check.reason ?? '路径未通过工作区策略校验');
+    }
+
+    fs.mkdirSync(check.realPath, { recursive: true });
+    await execFileAsync('git', ['init', '-q'], { cwd: check.realPath, timeout: 5000 }).catch(() => {});
+
+    const rec = await this.registerValidatedWorkspace(check.realPath, {
+      name: folderName,
+      kind: 'code',
+    });
+    if (defaultRuntime && rec.defaultRuntime !== defaultRuntime) {
+      return this.updateWorkspaceMeta(rec.id, { defaultRuntime });
+    }
+    return rec;
+  }
+
   async createWorkspace(params: {
     parentRoot?: string;
     name: string;
@@ -238,12 +281,13 @@ export class WorkspaceManager {
     if (!url || !/^(https?:\/\/|git@|ssh:\/\/)/.test(url)) {
       throw new Error('仅支持 https:// 或 git@/ssh:// 格式的 Git 仓库地址');
     }
-    const derivedName =
+    const rawDerived =
       params.name?.trim() ||
       path
         .basename(url.replace(/\/+$/, ''))
         .replace(/\.git$/i, '');
-    if (!derivedName) throw new Error('无法解析仓库目录名');
+    const derivedName = rawDerived.replace(/[\\/]+/g, '').trim();
+    if (!derivedName || derivedName === '.' || derivedName === '..') throw new Error('无法解析仓库目录名');
 
     const root = params.parentRoot?.trim() || this.getPolicy().allowedRoots[0];
     const targetPath = path.join(root, derivedName);
@@ -256,7 +300,7 @@ export class WorkspaceManager {
     }
 
     fs.mkdirSync(path.dirname(check.realPath), { recursive: true });
-    await execFileAsync('git', ['clone', '--depth', '1', url, check.realPath], { timeout: 120000 });
+    await execFileAsync('git', ['clone', '--depth', '1', '--', url, check.realPath], { timeout: 120000 });
 
     return this.registerValidatedWorkspace(check.realPath, { name: derivedName });
   }

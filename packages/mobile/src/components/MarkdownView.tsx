@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { memo, useState, type ReactNode } from 'react';
 import { Check, Copy, FileText } from 'lucide-react';
 import { platformBridge } from '../platform/bridge';
 import { parseFileLinkTarget, splitBareFilePaths } from '../lib/filePathLinks';
@@ -282,7 +282,7 @@ function renderTextBlock(content: string, blockKey: number, onOpenFile?: OnOpenF
   );
 }
 
-export function MarkdownView({
+export const MarkdownView = memo(function MarkdownView({
   text,
   streaming = false,
   onOpenFile,
@@ -327,4 +327,4 @@ export function MarkdownView({
       {streaming && <span className="stream-cursor" />}
     </div>
   );
-}
+});

@@ -745,6 +745,15 @@ export function createTier1Tools(registry: AndroidToolRegistry, getEnabledTiers:
           fetch('http://127.0.0.1:8787/api/feedback', { headers, signal: AbortSignal.timeout(5000) }),
           fetch('http://127.0.0.1:8787/api/targets', { headers, signal: AbortSignal.timeout(5000) }),
         ]);
+        if (!fbResp.ok || !tgtResp.ok) {
+          return jsonText(
+            {
+              ok: false,
+              error: `Daemon API error (feedback=${fbResp.status}, targets=${tgtResp.status})`,
+            },
+            true
+          );
+        }
         const fbJson = (await fbResp.json()) as { items?: any[] };
         const tgtJson = (await tgtResp.json()) as { targets?: any[]; debugProxy?: any };
         const items = Array.isArray(fbJson.items) ? fbJson.items.slice(0, limit) : [];
@@ -799,6 +808,10 @@ export function createTier1Tools(registry: AndroidToolRegistry, getEnabledTiers:
           signal: AbortSignal.timeout(15_000),
         }).catch(() => {});
 
+        const stat = fs.statSync(localPath);
+        if (stat.size > 25 * 1024 * 1024) {
+          return jsonText({ ok: false, error: `Audio file too large (${(stat.size / 1024 / 1024).toFixed(1)} MB > 25 MB)` }, true);
+        }
         const bytes = fs.readFileSync(localPath);
         const resp = await fetch('http://127.0.0.1:8789/transcribe', {
           method: 'POST',
@@ -806,7 +819,13 @@ export function createTier1Tools(registry: AndroidToolRegistry, getEnabledTiers:
           body: bytes,
           signal: AbortSignal.timeout(30_000),
         });
-        const result = (await resp.json()) as { text?: string; error?: string };
+        const raw = await resp.text();
+        let result: { text?: string; error?: string } = {};
+        try {
+          result = JSON.parse(raw) as typeof result;
+        } catch {
+          return jsonText({ ok: false, error: `ASR invalid response (HTTP ${resp.status}): ${raw.slice(0, 120)}` }, true);
+        }
         if (!resp.ok) {
           return jsonText({ ok: false, error: result.error || `ASR HTTP ${resp.status}` }, true);
         }

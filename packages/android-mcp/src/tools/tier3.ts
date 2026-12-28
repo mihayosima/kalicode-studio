@@ -34,9 +34,9 @@ export function createTier3Tools(): AndroidCapabilityTool[] {
                             x: args.x,
                             y: args.y,
                             normalized: Boolean(args.normalized),
-                            longPress: args.mode === 'longClick',
+                            mode: args.mode ?? 'click',
                         });
-                        return jsonText(fb);
+                        return jsonText(fb, !fb.ok);
                     }
                     return jsonText(res, true);
                 }
@@ -46,9 +46,9 @@ export function createTier3Tools(): AndroidCapabilityTool[] {
                             x: args.x,
                             y: args.y,
                             normalized: Boolean(args.normalized),
-                            longPress: args.mode === 'longClick',
+                            mode: args.mode ?? 'click',
                         });
-                        return jsonText(fb);
+                        return jsonText(fb, !fb.ok);
                     }
                     throw err;
                 }
@@ -76,11 +76,12 @@ export function createTier3Tools(): AndroidCapabilityTool[] {
                 if (!res.ok && res.clipboardPrepared) {
                     // Channel A prepared clipboard; fire keyevent PASTE via Channel B
                     const paste = await callChannelB('POST', '/ui/keyevent', { key: 'paste' });
-                    finalRes = { ok: true, method: 'clipboard_plus_channelB_paste', paste };
+                    finalRes = { ok: Boolean(paste.ok), method: 'clipboard_plus_channelB_paste', paste };
                 }
                 if (args.submitEnter && finalRes.ok) {
-                    await callChannelB('POST', '/ui/keyevent', { key: 'enter' });
-                    finalRes.submittedEnter = true;
+                    const enterRes = await callChannelB('POST', '/ui/keyevent', { key: 'enter' });
+                    finalRes.submittedEnter = Boolean(enterRes.ok);
+                    if (!enterRes.ok) finalRes.enterError = enterRes.error;
                 }
                 return jsonText(finalRes, !finalRes.ok);
             },
@@ -106,12 +107,12 @@ export function createTier3Tools(): AndroidCapabilityTool[] {
             async execute(args: Record<string, any>) {
                 try {
                     const res = await callChannelA('POST', '/ui/swipe', args, 25_000);
-                    return jsonText(res);
+                    return jsonText(res, !res.ok);
                 }
                 catch (err) {
                     if (!args.scrollUntilText) {
                         const fb = await callChannelB('POST', '/ui/swipe', args);
-                        return jsonText(fb);
+                        return jsonText(fb, !fb.ok);
                     }
                     throw err;
                 }

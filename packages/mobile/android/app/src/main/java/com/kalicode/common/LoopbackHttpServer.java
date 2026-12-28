@@ -15,8 +15,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Lightweight, zero-dependency loopback-only HTTP/1.1 JSON server used by both
@@ -116,7 +119,14 @@ public class LoopbackHttpServer {
         serverSocket = new ServerSocket(port, 32, InetAddress.getByName("127.0.0.1"));
         serverSocket.setReuseAddress(true);
         running = true;
-        pool = Executors.newCachedThreadPool();
+        pool = new ThreadPoolExecutor(
+                4,
+                16,
+                30L,
+                TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(32),
+                new ThreadPoolExecutor.AbortPolicy()
+        );
         acceptThread = new Thread(this::acceptLoop, "kalicode-http-" + port);
         acceptThread.setDaemon(false);
         acceptThread.start();
@@ -140,7 +150,11 @@ public class LoopbackHttpServer {
             try {
                 Socket client = serverSocket.accept();
                 client.setSoTimeout(30_000);
-                pool.execute(() -> handleClient(client));
+                try {
+                    pool.execute(() -> handleClient(client));
+                } catch (RejectedExecutionException rej) {
+                    try { client.close(); } catch (IOException ignored) {}
+                }
             } catch (IOException e) {
                 if (!running) break;
             }
@@ -205,12 +219,15 @@ public class LoopbackHttpServer {
         }
 
         byte[] body = new byte[0];
-        if (contentLength > 0 && contentLength <= 25 * 1024 * 1024) {
+        if (contentLength > 25 * 1024 * 1024) {
+            throw new IOException("Payload too large");
+        }
+        if (contentLength > 0) {
             body = new byte[contentLength];
             int offset = 0;
             while (offset < contentLength) {
                 int r = in.read(body, offset, contentLength - offset);
-                if (r < 0) break;
+                if (r < 0) throw new IOException("Unexpected EOF in request body");
                 offset += r;
             }
         }
@@ -236,6 +253,8 @@ public class LoopbackHttpServer {
                 : resp.status == 400 ? "Bad Request"
                 : resp.status == 401 ? "Unauthorized"
                 : resp.status == 404 ? "Not Found"
+                : resp.status == 413 ? "Payload Too Large"
+                : resp.status == 503 ? "Service Unavailable"
                 : "Internal Server Error";
         String header = "HTTP/1.1 " + resp.status + " " + reason + "\r\n"
                 + "Content-Type: " + resp.contentType + "\r\n"

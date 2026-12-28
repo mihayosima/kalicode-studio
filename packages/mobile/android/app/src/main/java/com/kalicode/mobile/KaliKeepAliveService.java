@@ -75,10 +75,11 @@ public class KaliKeepAliveService extends Service {
     }
 
     private void postLoopbackAsync(String urlStr, String jsonBody) {
-        new Thread(() -> {
+        Thread t = new Thread(() -> {
+            HttpURLConnection conn = null;
             try {
                 URL url = new URL(urlStr);
-                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn = (HttpURLConnection) url.openConnection();
                 conn.setConnectTimeout(1500);
                 conn.setReadTimeout(2000);
                 conn.setRequestMethod("POST");
@@ -88,10 +89,12 @@ public class KaliKeepAliveService extends Service {
                     os.write(jsonBody.getBytes(StandardCharsets.UTF_8));
                 }
                 conn.getResponseCode();
-                conn.disconnect();
             } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
             }
-        }).start();
+        });
+        t.start();
     }
 
     private void createNotificationChannel() {

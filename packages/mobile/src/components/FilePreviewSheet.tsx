@@ -82,12 +82,12 @@ export function FilePreviewSheet({
 
   return (
     <div
-      className="fixed inset-0 z-[75] flex flex-col bg-[var(--bg)] anim-enter"
+      className="fixed top-0 right-0 bottom-0 left-0 z-[75] flex flex-col bg-[var(--bg)] anim-enter"
       role="dialog"
       aria-label={displayName}
     >
       {/* Header */}
-      <header className="px-3 h-13 py-2 flex items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--bg)] shrink-0">
+      <header className="px-3 h-14 py-2 flex items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--bg)] shrink-0">
         <button
           type="button"
           onClick={() => {

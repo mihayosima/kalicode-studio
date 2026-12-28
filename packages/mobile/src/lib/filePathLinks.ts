@@ -178,6 +178,9 @@ export function splitBareFilePaths(text: string): TextSegment[] {
   let match: RegExpExecArray | null;
 
   while ((match = BARE_PATH_REGEX.exec(text)) !== null) {
+    // Skip URL tails such as "https://example.com/docs/index.html"
+    const before = text.slice(Math.max(0, match.index - 8), match.index);
+    if (/https?:\/\/$/i.test(before) || before.endsWith('://')) continue;
     let rawTok = match[0];
     // Trim trailing English punctuation that might end a sentence (e.g. "foo.md." or "foo.md,")
     let trailing = '';

@@ -115,17 +115,22 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     return sessionId ? all.filter((p) => p.sessionId === sessionId) : all;
   }
 
+  private permKey(sessionId: string, requestId: string): string {
+    return `${sessionId}:${requestId}`;
+  }
+
   respondPermission(
     sessionId: string,
     requestId: string,
     behavior: 'allow' | 'deny',
     opts?: { alwaysAllowTool?: boolean; message?: string }
   ): boolean {
-    const pending = this.pendingPermissions.get(requestId);
+    const key = this.permKey(sessionId, requestId);
+    const pending = this.pendingPermissions.get(key);
     if (!pending || pending.sessionId !== sessionId) return false;
     const warm = this.warmProcesses.get(sessionId);
     if (!warm || warm.proc.exitCode !== null) {
-      this.pendingPermissions.delete(requestId);
+      this.pendingPermissions.delete(key);
       return false;
     }
 
@@ -151,7 +156,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     } catch {
       return false;
     }
-    this.pendingPermissions.delete(requestId);
+    this.pendingPermissions.delete(key);
     for (const cb of this.permissionResolvedListeners) {
       cb({ sessionId, requestId, behavior });
     }
@@ -159,11 +164,11 @@ export class ClaudeCodeRuntime implements AgentRuntime {
   }
 
   private clearSessionPendingPermissions(sessionId: string): void {
-    for (const [reqId, p] of Array.from(this.pendingPermissions.entries())) {
+    for (const [key, p] of Array.from(this.pendingPermissions.entries())) {
       if (p.sessionId === sessionId) {
-        this.pendingPermissions.delete(reqId);
+        this.pendingPermissions.delete(key);
         for (const cb of this.permissionResolvedListeners) {
-          cb({ sessionId, requestId: reqId, behavior: 'deny' });
+          cb({ sessionId, requestId: p.requestId, behavior: 'deny' });
         }
       }
     }
@@ -603,6 +608,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     });
 
     proc.on('close', (code, signal) => {
+      rl.close();
       if (warm.idleTimer) clearTimeout(warm.idleTimer);
       this.clearSessionPendingPermissions(warm.sessionId);
       if (this.warmProcesses.get(warm.sessionId) === warm) {
@@ -615,7 +621,8 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       if (s) {
         const wasRunning = s.status === 'running';
         if (wasRunning && hadActiveTurn) {
-          const isAbort = signal === 'SIGINT' || signal === 'SIGTERM' || signal === 'SIGKILL';
+          const isIntentional = Boolean((warm as { intentionalStop?: boolean }).intentionalStop);
+          const isAbort = isIntentional || signal === 'SIGINT' || signal === 'SIGTERM';
           if (isAbort) {
             this.turnLog.appendEvent(warm.sessionId, 'turn_interrupted', {
               reason: '已停止当前后台任务',
@@ -626,7 +633,8 @@ export class ClaudeCodeRuntime implements AgentRuntime {
               warmProcessAlive: false,
             });
           } else {
-            const errMsg = stderrBuf.trim() || `Claude Code 进程意外退出 (code=${code}, signal=${signal})`;
+            const oomHint = signal === 'SIGKILL' ? '（可能被 Android LMK 内存回收）' : '';
+            const errMsg = stderrBuf.trim() || `Claude Code 进程意外退出 (code=${code}, signal=${signal})${oomHint}`;
             this.turnLog.appendEvent(warm.sessionId, 'turn_error', { message: errMsg });
             this.turnLog.updateSession(warm.sessionId, {
               status: 'error',
@@ -738,7 +746,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
           description,
           createdAt: Date.now(),
         };
-        this.pendingPermissions.set(requestId, pending);
+        this.pendingPermissions.set(this.permKey(sid, requestId), pending);
         for (const cb of this.permissionRequestListeners) cb(pending);
       }
       return;
@@ -881,8 +889,27 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     this.clearSessionPendingPermissions(sessionId);
     const warm = this.warmProcesses.get(sessionId);
     if (!warm || warm.proc.exitCode !== null) return false;
+    (warm as { intentionalStop?: boolean }).intentionalStop = true;
     try {
       warm.proc.kill('SIGINT');
+      const termTimer = setTimeout(() => {
+        try {
+          if (warm.proc.exitCode === null && warm.busy) {
+            warm.proc.kill('SIGTERM');
+            const killTimer = setTimeout(() => {
+              try {
+                if (warm.proc.exitCode === null && warm.busy) warm.proc.kill('SIGKILL');
+              } catch {
+                // ignore
+              }
+            }, 2000);
+            killTimer.unref?.();
+          }
+        } catch {
+          // ignore
+        }
+      }, 2000);
+      termTimer.unref?.();
       return true;
     } catch {
       return false;
@@ -890,8 +917,10 @@ export class ClaudeCodeRuntime implements AgentRuntime {
   }
 
   private forceKillProcess(sessionId: string): void {
+    this.clearSessionPendingPermissions(sessionId);
     const warm = this.warmProcesses.get(sessionId);
     if (!warm) return;
+    (warm as { intentionalStop?: boolean }).intentionalStop = true;
     if (warm.idleTimer) clearTimeout(warm.idleTimer);
     this.warmProcesses.delete(sessionId);
     try {
@@ -927,8 +956,10 @@ export class ClaudeCodeRuntime implements AgentRuntime {
   }
 
   closeSessionProcess(sessionId: string): void {
+    this.clearSessionPendingPermissions(sessionId);
     const warm = this.warmProcesses.get(sessionId);
     if (!warm) return;
+    (warm as { intentionalStop?: boolean }).intentionalStop = true;
     if (warm.idleTimer) clearTimeout(warm.idleTimer);
     this.warmProcesses.delete(sessionId);
 
@@ -955,11 +986,24 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 
     try {
       warm.proc.stdin.end();
-      setTimeout(() => {
-        if (warm.proc.exitCode === null) {
-          warm.proc.kill('SIGTERM');
+      const termTimer = setTimeout(() => {
+        try {
+          if (warm.proc.exitCode === null) {
+            warm.proc.kill('SIGTERM');
+            const killTimer = setTimeout(() => {
+              try {
+                if (warm.proc.exitCode === null) warm.proc.kill('SIGKILL');
+              } catch {
+                // ignore
+              }
+            }, 2000);
+            killTimer.unref?.();
+          }
+        } catch {
+          // ignore
         }
       }, 1500);
+      termTimer.unref?.();
     } catch {
       // ignore
     }

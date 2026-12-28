@@ -158,8 +158,17 @@ export class ModalityNegotiator {
       ? normalizeChatEndpoint(vpCfg.baseUrl!)
       : 'https://api.deepseek.com/chat/completions';
 
+    const isDeepSeekHost = (rawUrl: string): boolean => {
+      try {
+        const u = new URL(rawUrl);
+        return u.protocol === 'https:' && (u.hostname === 'api.deepseek.com' || u.hostname === 'deepseek.com');
+      } catch {
+        return false;
+      }
+    };
+
     const apiKey = useCustom
-      ? (vpCfg.apiKey?.trim() || (endpoint.includes('deepseek.com') ? defaultKey : ''))
+      ? (vpCfg.apiKey?.trim() || (isDeepSeekHost(endpoint) ? defaultKey : ''))
       : defaultKey;
 
     const defaultFastModel =
@@ -220,7 +229,14 @@ export class ModalityNegotiator {
     };
     if (stream) payload.stream = true;
     // Hint OpenAI-compatible providers that support thinking toggle (e.g. DashScope / Volcengine / DeepSeek)
-    if (prep.disableThinking && !prep.endpoint.includes('api.deepseek.com')) {
+    let isOfficialDeepSeek = false;
+    try {
+      const u = new URL(prep.endpoint);
+      isOfficialDeepSeek = u.hostname === 'api.deepseek.com';
+    } catch {
+      isOfficialDeepSeek = false;
+    }
+    if (prep.disableThinking && !isOfficialDeepSeek) {
       payload.enable_thinking = false;
     }
     return payload;
@@ -326,31 +342,41 @@ export class ModalityNegotiator {
       const decoder = new TextDecoder();
       let buf = '';
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        let nlIdx = buf.indexOf('\n');
-        while (nlIdx !== -1) {
-          const line = buf.slice(0, nlIdx).trim();
-          buf = buf.slice(nlIdx + 1);
-          nlIdx = buf.indexOf('\n');
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
-          try {
-            const chunk = JSON.parse(payload) as {
-              choices?: Array<{ delta?: { content?: string } }>;
-            };
-            const delta = chunk.choices?.[0]?.delta?.content;
-            if (delta) {
-              full += delta;
-              onDelta(delta, full);
-            }
-          } catch {
-            // ignore malformed SSE chunk
+      const processLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) return;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') return;
+        try {
+          const chunk = JSON.parse(payload) as {
+            choices?: Array<{ delta?: { content?: string } }>;
+          };
+          const delta = chunk.choices?.[0]?.delta?.content;
+          if (delta) {
+            full += delta;
+            onDelta(delta, full);
+          }
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      };
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let nlIdx = buf.indexOf('\n');
+          while (nlIdx !== -1) {
+            processLine(buf.slice(0, nlIdx));
+            buf = buf.slice(nlIdx + 1);
+            nlIdx = buf.indexOf('\n');
           }
         }
+        buf += decoder.decode();
+        if (buf.trim()) processLine(buf);
+      } finally {
+        reader.cancel().catch(() => {});
       }
 
       const trimmed = full.trim();

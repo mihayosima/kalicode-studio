@@ -19,5 +19,13 @@ export default defineConfig({
     cssTarget: 'chrome80',
     outDir: 'dist',
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom'],
+          lucide: ['lucide-react'],
+        },
+      },
+    },
   },
 });

@@ -39,10 +39,18 @@ export interface PermissionResolvedEvent {
   behavior: 'allow' | 'deny';
 }
 
+export interface AgentRuntimeStatus {
+  installed: boolean;
+  authenticated: boolean;
+  authHint?: string;
+  version?: string;
+}
+
 export interface AgentRuntime {
   readonly id: string;
   readonly name: string;
   supportedModes(): ExecutionMode[];
+  getStatus?(): Promise<AgentRuntimeStatus>;
   getDiscoveredSlashCommands(): SlashCommandInfo[];
   setClientForeground(foreground: boolean): void;
   enqueueTurn(req: TurnExecutionRequest): Promise<void>;
@@ -86,6 +94,30 @@ export class AgentRuntimeRegistry {
 
   has(id: string): boolean {
     return this.runtimes.has(id);
+  }
+
+  async listDetailed(): Promise<
+    Array<{
+      id: string;
+      name: string;
+      supportedModes: ExecutionMode[];
+      installed?: boolean;
+      authenticated?: boolean;
+      authHint?: string;
+      version?: string;
+    }>
+  > {
+    const out = [];
+    for (const r of this.runtimes.values()) {
+      const st = r.getStatus ? await r.getStatus().catch(() => undefined) : undefined;
+      out.push({
+        id: r.id,
+        name: r.name,
+        supportedModes: r.supportedModes(),
+        ...(st ?? {}),
+      });
+    }
+    return out;
   }
 
   list(): Array<{ id: string; name: string; supportedModes: ExecutionMode[] }> {

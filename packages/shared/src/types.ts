@@ -127,7 +127,7 @@ export interface SessionRecord {
 
 export interface RuntimeProcessInfo {
   id: string;
-  kind: 'claude-cli' | 'asr-worker' | 'pty';
+  kind: 'claude-cli' | 'codex-cli' | 'agy-cli' | 'asr-worker' | 'pty';
   pid: number;
   label: string;
   workspaceId?: string;
@@ -315,7 +315,15 @@ export interface HostInfo {
   androidMcp: AndroidMcpConfig;
   voicePostProcess?: Omit<VoicePostProcessRouteConfig, 'apiKey'> & { hasApiKey: boolean };
   asrIdleTtlSec?: number;
-  runtimes: Array<{ id: string; name: string; supportedModes: ExecutionMode[] }>;
+  runtimes: Array<{
+    id: string;
+    name: string;
+    supportedModes: ExecutionMode[];
+    installed?: boolean;
+    authenticated?: boolean;
+    authHint?: string;
+    version?: string;
+  }>;
   asrProviders: Array<{ id: string; name: string; ready: boolean; mode: 'local-worker' | 'cloud' }>;
   debugProxyPort?: number;
 }

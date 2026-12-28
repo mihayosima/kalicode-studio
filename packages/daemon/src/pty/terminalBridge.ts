@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import type { RuntimeProcessInfo } from '@kalicode/shared';
 
 interface PtyInstance {
@@ -10,7 +11,7 @@ interface PtyInstance {
 }
 
 const PYTHON_PTY_BRIDGE = `
-import os, pty, select, sys, fcntl, termios, struct, json
+import os, pty, select, signal, sys, fcntl, termios, struct
 
 cols = int(sys.argv[1]) if len(sys.argv) > 1 else 80
 rows = int(sys.argv[2]) if len(sys.argv) > 2 else 24
@@ -23,29 +24,60 @@ if pid == 0:
     os.environ["TERM"] = "xterm-256color"
     os.execvp(shell, [shell, "-i"])
 else:
+    def _on_term(_signum, _frame):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    signal.signal(signal.SIGTERM, _on_term)
     winsize = struct.pack("HHHH", rows, cols, 0, 0)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
-    while True:
-        r, _, _ = select.select([fd, stdin_fd], [], [])
-        if fd in r:
+    try:
+        while True:
             try:
-                data = os.read(fd, 4096)
-                if not data:
-                    break
-                os.write(stdout_fd, data)
-            except OSError:
+                r, _, _ = select.select([fd, stdin_fd], [], [])
+            except InterruptedError:
                 break
-        if stdin_fd in r:
-            try:
-                data = os.read(stdin_fd, 4096)
-                if not data:
+            if fd in r:
+                try:
+                    data = os.read(fd, 4096)
+                    if not data:
+                        break
+                    os.write(stdout_fd, data)
+                except OSError:
                     break
-                os.write(fd, data)
-            except OSError:
-                break
+            if stdin_fd in r:
+                try:
+                    data = os.read(stdin_fd, 4096)
+                    if not data:
+                        break
+                    os.write(fd, data)
+                except OSError:
+                    break
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except OSError:
+            pass
 `;
+
+function sanitizeShellEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base, TERM: 'xterm-256color' };
+  delete env.KALICODE_TOKEN;
+  delete env.DEEPSEEK_API_KEY;
+  delete env.ANTHROPIC_AUTH_TOKEN;
+  return env;
+}
 
 export class TerminalBridge {
   private sessions = new Map<string, PtyInstance>();
@@ -67,26 +99,29 @@ export class TerminalBridge {
     const rows = String(clampDim(params.rows, 24));
 
     let proc: ChildProcessWithoutNullStreams;
+    const shellEnv = sanitizeShellEnv(process.env);
     if (process.platform === 'linux') {
       proc = spawn('python3', ['-u', '-c', PYTHON_PTY_BRIDGE, cols, rows], {
         cwd: params.cwd,
-        env: { ...process.env, TERM: 'xterm-256color' },
+        env: shellEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } else {
       // Fallback for Windows local dev testing
       proc = spawn('cmd.exe', [], {
         cwd: params.cwd,
-        env: process.env,
+        env: shellEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     }
 
+    const outDecoder = new StringDecoder('utf-8');
+    const errDecoder = new StringDecoder('utf-8');
     proc.stdin.on('error', () => {
       // ignore EPIPE when the child exits while a write is in flight
     });
-    proc.stdout.on('data', (buf: Buffer) => params.onData(buf.toString('utf-8')));
-    proc.stderr.on('data', (buf: Buffer) => params.onData(buf.toString('utf-8')));
+    proc.stdout.on('data', (buf: Buffer) => params.onData(outDecoder.write(buf)));
+    proc.stderr.on('data', (buf: Buffer) => params.onData(errDecoder.write(buf)));
 
     let exited = false;
     const emitExit = (code: number | null) => {
@@ -139,6 +174,14 @@ export class TerminalBridge {
     this.sessions.delete(ptyId);
     try {
       inst.proc.kill('SIGTERM');
+      const timer = setTimeout(() => {
+        try {
+          if (inst.proc.exitCode === null) inst.proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }, 1500);
+      timer.unref?.();
     } catch {
       // ignore
     }

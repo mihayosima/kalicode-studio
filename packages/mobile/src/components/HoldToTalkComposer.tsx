@@ -335,7 +335,6 @@ export function HoldToTalkComposer({
         skipLlm: true,
       });
       if (voiceOpRevRef.current !== opRev) {
-        setPhase('idle');
         return;
       }
       rawSegment = (res.rawText || '').trim();
@@ -343,7 +342,6 @@ export function HoldToTalkComposer({
     } catch (err) {
       recordingStartedRef.current = false;
       if (voiceOpRevRef.current !== opRev) {
-        setPhase('idle');
         return;
       }
       transcribeFailedMsg = err instanceof Error ? err.message : '语音识别失败';
@@ -662,7 +660,7 @@ export function HoldToTalkComposer({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
-                if (hasPayload && !isRunning) {
+                if (hasPayload && !isRunning && !effectiveRecording && phase !== 'transcribing') {
                   handleSendClick();
                 }
               }

@@ -59,6 +59,18 @@ export function WorkspaceRunView({
     setOutput('');
     ptyIdRef.current = null;
     setPtyId(null);
+    const openPty = () => {
+      if (!ptyIdRef.current) {
+        client.sendWs({ type: 'pty_open', workspaceId: workspace.id, cols: 80, rows: 24 });
+      }
+    };
+    const unsubStatus = client.onStatus((ok) => {
+      if (ok) openPty();
+      else {
+        ptyIdRef.current = null;
+        setPtyId(null);
+      }
+    });
     const unsub = client.onMessage((msg) => {
       if (msg.type === 'pty_opened' && msg.workspaceId === workspace.id) {
         ptyIdRef.current = msg.ptyId;
@@ -70,15 +82,16 @@ export function WorkspaceRunView({
         setPtyId(null);
       }
     });
-    client.sendWs({ type: 'pty_open', workspaceId: workspace.id, cols: 80, rows: 24 });
+    openPty();
     return () => {
+      unsubStatus();
       unsub();
       if (ptyIdRef.current) {
         client.sendWs({ type: 'pty_close', ptyId: ptyIdRef.current });
         ptyIdRef.current = null;
       }
     };
-  }, [workspace.id, previewTerminalOutput]);
+  }, [client, workspace.id, previewTerminalOutput]);
 
   useEffect(() => {
     if (preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight;
@@ -90,8 +103,9 @@ export function WorkspaceRunView({
       setOutput((prev) => prev + data);
       return;
     }
-    if (!ptyId) return;
-    client.sendWs({ type: 'pty_input', ptyId, data });
+    const curPty = ptyIdRef.current ?? ptyId;
+    if (!curPty) return;
+    client.sendWs({ type: 'pty_input', ptyId: curPty, data });
   };
 
   const submitCmd = () => {

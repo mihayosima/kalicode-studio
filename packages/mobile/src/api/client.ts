@@ -52,10 +52,16 @@ export class KaliCodeClient {
   resolveUploadUrl(url?: string): string {
     if (!url) return '';
     if (url.startsWith('data:') || url.startsWith('http://') || url.startsWith('https://')) return url;
-    const base = this.apiBase();
-    const sep = url.includes('?') ? '&' : '?';
-    const tok = this.host.token ? `${sep}token=${encodeURIComponent(this.host.token)}` : '';
-    return `${base}${url}${tok}`;
+    try {
+      const parsed = new URL(url, this.apiBase() + '/');
+      if (this.host.token) parsed.searchParams.set('token', this.host.token);
+      return parsed.toString();
+    } catch {
+      const base = this.apiBase();
+      const sep = url.includes('?') ? '&' : '?';
+      const tok = this.host.token ? `${sep}token=${encodeURIComponent(this.host.token)}` : '';
+      return `${base}${url}${tok}`;
+    }
   }
 
   private headers(hasBody: boolean): Record<string, string> {
@@ -66,13 +72,17 @@ export class KaliCodeClient {
   }
 
   async checkHealth(): Promise<boolean> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 1500);
     try {
       const resp = await fetch(`${this.apiBase()}/api/health`, {
-        signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(1500) : undefined,
+        signal: controller.signal,
       });
       return resp.ok;
     } catch {
       return false;
+    } finally {
+      window.clearTimeout(timer);
     }
   }
 
@@ -237,41 +247,51 @@ export class KaliCodeClient {
     } | null = null;
     let lastAccumulated = '';
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let nlIdx = buf.indexOf('\n');
-      while (nlIdx !== -1) {
-        const line = buf.slice(0, nlIdx).trim();
-        buf = buf.slice(nlIdx + 1);
-        nlIdx = buf.indexOf('\n');
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload) continue;
-        try {
-          const msg = JSON.parse(payload) as {
-            delta?: string;
-            text?: string;
-            done?: boolean;
-            calibratedText?: string;
-            appliedGlossary?: Array<{ from: string; to: string }>;
-            llmUsed?: boolean;
+    const processSseLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return;
+      const payload = line.slice(5).trim();
+      if (!payload) return;
+      try {
+        const msg = JSON.parse(payload) as {
+          delta?: string;
+          text?: string;
+          done?: boolean;
+          calibratedText?: string;
+          appliedGlossary?: Array<{ from: string; to: string }>;
+          llmUsed?: boolean;
+        };
+        if (msg.done) {
+          finalResult = {
+            calibratedText: msg.calibratedText ?? (lastAccumulated || params.rawText.trim()),
+            appliedGlossary: msg.appliedGlossary ?? [],
+            llmUsed: Boolean(msg.llmUsed),
           };
-          if (msg.done) {
-            finalResult = {
-              calibratedText: msg.calibratedText ?? (lastAccumulated || params.rawText.trim()),
-              appliedGlossary: msg.appliedGlossary ?? [],
-              llmUsed: Boolean(msg.llmUsed),
-            };
-          } else if (typeof msg.delta === 'string') {
-            lastAccumulated = typeof msg.text === 'string' ? msg.text : lastAccumulated + msg.delta;
-            onDelta(msg.delta, lastAccumulated);
-          }
-        } catch {
-          // ignore malformed SSE chunk
+        } else if (typeof msg.delta === 'string') {
+          lastAccumulated = typeof msg.text === 'string' ? msg.text : lastAccumulated + msg.delta;
+          onDelta(msg.delta, lastAccumulated);
+        }
+      } catch {
+        // ignore malformed SSE chunk
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nlIdx = buf.indexOf('\n');
+        while (nlIdx !== -1) {
+          processSseLine(buf.slice(0, nlIdx));
+          buf = buf.slice(nlIdx + 1);
+          nlIdx = buf.indexOf('\n');
         }
       }
+      buf += decoder.decode();
+      if (buf.trim()) processSseLine(buf);
+    } finally {
+      reader.cancel().catch(() => {});
     }
 
     return (
@@ -307,6 +327,13 @@ export class KaliCodeClient {
 
   openQuickChat(): Promise<{ workspace: WorkspaceRecord }> {
     return this.request('/api/workspaces/quick-chat', { method: 'POST', body: '{}' });
+  }
+
+  createQuickCode(runtimeId?: string): Promise<{ workspace: WorkspaceRecord }> {
+    return this.request('/api/workspaces/quick-code', {
+      method: 'POST',
+      body: JSON.stringify(runtimeId ? { runtimeId } : {}),
+    });
   }
 
   validateWorkspacePath(
@@ -368,6 +395,7 @@ export class KaliCodeClient {
   createSession(params: {
     workspaceId: string;
     kind?: 'chat' | 'code';
+    runtimeId?: string;
     modelProfileId?: string;
     effortLevel?: EffortLevel;
     permissionMode?: ExecutionMode;
@@ -570,9 +598,28 @@ export class KaliCodeClient {
     return () => this.statusListeners.delete(cb);
   }
 
+  private reconnectAttempt = 0;
+  private pingTimer: number | null = null;
+  private pongTimeoutTimer: number | null = null;
+
+  private clearHeartbeat(): void {
+    if (this.pingTimer) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.pongTimeoutTimer) {
+      window.clearTimeout(this.pongTimeoutTimer);
+      this.pongTimeoutTimer = null;
+    }
+  }
+
   connectWs(): void {
     if (!this.host.token) return;
     this.closedManually = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
 
     const wsUrl =
@@ -583,22 +630,49 @@ export class KaliCodeClient {
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       this.connected = true;
+      this.reconnectAttempt = 0;
+      this.clearHeartbeat();
+      this.pingTimer = window.setInterval(() => {
+        if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+        try {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        } catch {
+          return;
+        }
+        if (this.pongTimeoutTimer) window.clearTimeout(this.pongTimeoutTimer);
+        this.pongTimeoutTimer = window.setTimeout(() => {
+          if (this.ws === ws) ws.close();
+        }, 10_000);
+      }, 25_000);
       for (const cb of this.statusListeners) cb(true);
     };
     ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
+      if (this.pongTimeoutTimer) {
+        window.clearTimeout(this.pongTimeoutTimer);
+        this.pongTimeoutTimer = null;
+      }
       try {
         const msg = JSON.parse(String(ev.data)) as WsServerMessage;
+        if (msg.type === 'pong') return;
         for (const cb of this.wsListeners) cb(msg);
       } catch {
         // ignore
       }
     };
     ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
       this.connected = false;
+      this.clearHeartbeat();
       for (const cb of this.statusListeners) cb(false);
       if (!this.closedManually) {
-        this.reconnectTimer = window.setTimeout(() => this.connectWs(), 2000);
+        const baseDelay = Math.min(20_000, 1000 * Math.pow(2, this.reconnectAttempt));
+        const jitter = Math.floor(Math.random() * 400);
+        this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 5);
+        this.reconnectTimer = window.setTimeout(() => this.connectWs(), baseDelay + jitter);
       }
     };
     ws.onerror = () => {};
@@ -612,12 +686,14 @@ export class KaliCodeClient {
 
   disconnectWs(): void {
     this.closedManually = true;
+    this.clearHeartbeat();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.ws?.close();
+    const ws = this.ws;
     this.ws = null;
+    ws?.close();
     this.connected = false;
   }
 }

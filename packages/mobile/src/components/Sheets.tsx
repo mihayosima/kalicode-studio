@@ -19,6 +19,7 @@ import {
 import type {
   EffortLevel,
   ExecutionMode,
+  HostInfo,
   ModelProfile,
   PolicyValidationResult,
   SessionRecord,
@@ -36,10 +37,10 @@ export function formatShortPath(p?: string | null): string {
 }
 
 export const EFFORT_LABELS: Record<EffortLevel, { label: string; hint: string }> = {
-  low: { label: '低', hint: '极速响应' },
+  low: { label: '低', hint: '快速' },
   medium: { label: '中', hint: '均衡' },
-  high: { label: '高', hint: '推荐质量' },
-  max: { label: '极高', hint: '深度推理' },
+  high: { label: '高', hint: '推荐' },
+  max: { label: '极高', hint: '深度' },
 };
 
 function SheetFrame({
@@ -57,13 +58,13 @@ function SheetFrame({
     <>
       <div
         onClick={onClose}
-        className={`fixed top-0 right-0 bottom-0 left-0 bg-black/55 z-40 transition-opacity duration-200 ${
+        className={`fixed top-0 right-0 bottom-0 left-0 bg-black/50 backdrop-blur-[3px] z-40 transition-opacity duration-200 ${
           open ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
         }`}
       />
       <section
         aria-hidden={!open}
-        className={`fixed left-0 right-0 bottom-0 max-h-[84vh] bg-[var(--surface-2)] border-t border-[var(--line-strong)] rounded-t-[24px] z-50 flex flex-col transition-transform duration-300 spring-ease max-w-2xl mx-auto ${
+        className={`fixed left-0 right-0 bottom-0 max-h-[84vh] bg-[var(--surface-2)] border-t border-[var(--line-strong)] rounded-t-[26px] z-50 flex flex-col transition-transform duration-300 spring-ease max-w-2xl mx-auto will-change-transform ${
           open ? 'translate-y-0' : 'translate-y-full pointer-events-none'
         }`}
       >
@@ -86,10 +87,18 @@ function SheetFrame({
   );
 }
 
-// 1. Model + Effort Quality + Execution Mode Sheet
+export function runtimeShortLabel(rtId?: string): string {
+  if (rtId === 'codex') return 'Codex';
+  if (rtId === 'agy') return 'AGY';
+  return 'Claude';
+}
+
+// 1. Model + Effort + Mode Sheet (Engine locked per session — read-only badge inside chat!)
 export function ModelEffortModeSheet({
   open,
   onClose,
+  runtimes,
+  activeRuntimeId,
   models,
   activeModelId,
   onSelectModel,
@@ -101,6 +110,8 @@ export function ModelEffortModeSheet({
 }: {
   open: boolean;
   onClose: () => void;
+  runtimes?: HostInfo['runtimes'];
+  activeRuntimeId?: string;
   models: ModelProfile[];
   activeModelId: string;
   onSelectModel: (id: string) => void;
@@ -110,50 +121,68 @@ export function ModelEffortModeSheet({
   onSelectMode: (mode: ExecutionMode) => void;
   onManageWorkspace?: () => void;
 }) {
+  const rtId = activeRuntimeId ?? 'claude-code';
+  const isSubscriptionCli = rtId === 'codex' || rtId === 'agy';
   const currentModel = models.find((m) => m.id === activeModelId) ?? models[0];
-  const effortOptions: EffortLevel[] = currentModel?.effortLevels?.length
+  const effortOptions: EffortLevel[] = isSubscriptionCli
+    ? ['low', 'medium', 'high', 'max']
+    : currentModel?.effortLevels?.length
     ? currentModel.effortLevels
     : ['low', 'high', 'max'];
-  const modeOrder: ExecutionMode[] = ['acceptEdits', 'bypassPermissions', 'plan', 'auto', 'manual'];
+  const activeRuntime = runtimes?.find((r) => r.id === rtId);
+  const modeOrder: ExecutionMode[] = activeRuntime?.supportedModes?.length
+    ? activeRuntime.supportedModes.filter((m) => m in MODE_LABELS)
+    : ['acceptEdits', 'bypassPermissions', 'plan', 'auto', 'manual'];
 
   return (
-    <SheetFrame open={open} title="模型、质量与执行模式" onClose={onClose}>
-      <div className="space-y-2">
-        <div className="px-1 text-xs font-medium text-[var(--fg-muted)]">模型</div>
-        <div className="grouped-list">
-          {models.map((m) => {
-            const selected = m.id === activeModelId;
-            return (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => {
-                  platformBridge.haptic('light');
-                  onSelectModel(m.id);
-                }}
-                className="grouped-row w-full px-4 py-3.5 flex items-center justify-between text-left hover:bg-[var(--surface-2)] transition cursor-pointer"
-              >
-                <div className="min-w-0 pr-3">
-                  <div className="text-[14px] font-medium text-[var(--fg)] flex items-center gap-2">
-                    <span className="truncate">{m.name}</span>
-                    {m.capabilities.image && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-2)] text-[var(--fg-muted)] shrink-0">
-                        识图
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[11px] text-[var(--fg-muted)] mt-0.5 truncate">{m.description}</div>
-                </div>
-                {selected && <Check className="w-4 h-4 text-[var(--accent)] shrink-0" />}
-              </button>
-            );
-          })}
-        </div>
+    <SheetFrame open={open} title={isSubscriptionCli ? `${runtimeShortLabel(rtId)} 设置` : '模型与权限'} onClose={onClose}>
+      <div className="grouped-list px-4 py-3 flex items-center justify-between">
+        <span className="text-[13px] font-medium text-[var(--fg)]">
+          {rtId === 'codex' ? 'Codex CLI' : rtId === 'agy' ? 'Antigravity CLI' : 'Claude Code'}
+        </span>
+        <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent)]">
+          {isSubscriptionCli ? '订阅' : 'API'}
+        </span>
       </div>
 
+      {!isSubscriptionCli && (
+        <div className="space-y-2">
+          <div className="px-1 text-xs font-medium text-[var(--fg-muted)]">模型</div>
+          <div className="grouped-list">
+            {models.map((m) => {
+              const selected = m.id === activeModelId;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => {
+                    platformBridge.haptic('light');
+                    onSelectModel(m.id);
+                  }}
+                  className="grouped-row w-full px-4 py-3.5 flex items-center justify-between text-left hover:bg-[var(--surface-2)] transition cursor-pointer"
+                >
+                  <div className="min-w-0 pr-3">
+                    <div className="text-[14px] font-medium text-[var(--fg)] flex items-center gap-2">
+                      <span className="truncate">{m.name}</span>
+                      {m.capabilities.image && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-2)] text-[var(--fg-muted)] shrink-0">
+                          识图
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-[var(--fg-muted)] mt-0.5 truncate">{m.description}</div>
+                  </div>
+                  {selected && <Check className="w-4 h-4 text-[var(--accent)] shrink-0" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <div className="space-y-2">
-        <div className="px-1 text-xs font-medium text-[var(--fg-muted)]">思考质量</div>
-        <div className="grid grid-cols-3 gap-2">
+        <div className="px-1 text-xs font-medium text-[var(--fg-muted)]">推理强度</div>
+        <div className={`grid ${effortOptions.length === 4 ? 'grid-cols-4' : 'grid-cols-3'} gap-2`}>
           {effortOptions.map((lvl) => {
             const selected = activeEffort === lvl;
             const meta = EFFORT_LABELS[lvl];
@@ -222,7 +251,7 @@ export function ModelEffortModeSheet({
             }}
             className="w-full px-4 py-3.5 flex items-center justify-between text-left hover:bg-[var(--surface-2)] transition cursor-pointer"
           >
-            <span className="text-[14px] font-medium text-[var(--fg)]">管理当前项目（重命名 / 置顶 / 删除）</span>
+            <span className="text-[14px] font-medium text-[var(--fg)]">管理项目</span>
             <ChevronRight className="w-4 h-4 text-[var(--fg-faint)] shrink-0" />
           </button>
         </div>
@@ -755,11 +784,13 @@ export function WorkspaceManageSheet({
   );
 }
 
-// 5. New Session Picker Sheet (Chat or Code + Directory Picker)
+// 5. New Session Picker Sheet (Engine + Chat/Code + Quick Isolated Dir / Existing Dir)
 export function NewSessionPickerSheet({
   open,
   onClose,
   initialKind = 'chat',
+  runtimes,
+  defaultRuntimeId = 'claude-code',
   workspaces,
   onCreateSession,
   onCreateWorkspace,
@@ -767,21 +798,27 @@ export function NewSessionPickerSheet({
   open: boolean;
   onClose: () => void;
   initialKind?: 'chat' | 'code';
+  runtimes?: HostInfo['runtimes'];
+  defaultRuntimeId?: string;
   workspaces: WorkspaceRecord[];
-  onCreateSession: (kind: 'chat' | 'code', workspace: WorkspaceRecord | null) => void;
+  onCreateSession: (kind: 'chat' | 'code', workspace: WorkspaceRecord | null, runtimeId: string) => void;
   onCreateWorkspace: (kind: 'chat' | 'code') => void;
 }) {
   const [kind, setKind] = useState<'chat' | 'code'>(initialKind);
+  const [runtimeId, setRuntimeId] = useState<string>(defaultRuntimeId);
 
   useEffect(() => {
-    if (open) setKind(initialKind);
-  }, [open, initialKind]);
+    if (open) {
+      setKind(initialKind);
+      setRuntimeId(defaultRuntimeId);
+    }
+  }, [open, initialKind, defaultRuntimeId]);
 
   const codeWorkspaces = workspaces.filter((w) => w.kind !== 'quick-chat');
 
   return (
     <SheetFrame open={open} title="新建会话" onClose={onClose}>
-      <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--surface-1)] border border-[var(--line)]">
+      <div className="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-[var(--surface-1)] border border-[var(--line)]">
         {(
           [
             ['chat', 'Chat'],
@@ -795,7 +832,7 @@ export function NewSessionPickerSheet({
               platformBridge.haptic('light');
               setKind(k);
             }}
-            className={`py-2 rounded-lg text-xs font-semibold cursor-pointer transition inline-flex items-center justify-center gap-1.5 ${
+            className={`py-2 rounded-xl text-[13px] font-semibold cursor-pointer transition inline-flex items-center justify-center gap-1.5 pressable ${
               kind === k ? 'bg-[var(--surface-3)] text-[var(--fg)]' : 'text-[var(--fg-muted)]'
             }`}
           >
@@ -805,29 +842,79 @@ export function NewSessionPickerSheet({
         ))}
       </div>
 
+      {runtimes && runtimes.length > 0 && (
+        <div className="space-y-2">
+          <div className="px-1 text-xs font-medium text-[var(--fg-muted)]">引擎</div>
+          <div className="grid grid-cols-3 gap-2">
+            {runtimes.map((rt) => {
+              const selected = runtimeId === rt.id;
+              const disabled = rt.installed === false;
+              const label = runtimeShortLabel(rt.id);
+              const sub =
+                rt.installed === false
+                  ? '未安装'
+                  : rt.authenticated === false
+                  ? '待登录'
+                  : rt.id === 'claude-code'
+                  ? 'API'
+                  : '订阅';
+              return (
+                <button
+                  key={rt.id}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => {
+                    platformBridge.haptic('light');
+                    setRuntimeId(rt.id);
+                  }}
+                  className={`py-2.5 px-2 rounded-xl border text-center transition cursor-pointer pressable disabled:opacity-45 ${
+                    selected
+                      ? 'bg-[var(--accent-soft)] border-[var(--accent-line)]'
+                      : 'bg-[var(--surface-1)] border-[var(--line)]'
+                  }`}
+                >
+                  <div className={`text-[13px] font-semibold ${selected ? 'text-[var(--accent)]' : 'text-[var(--fg)]'}`}>
+                    {label}
+                  </div>
+                  <div className={`text-[10px] mt-0.5 ${rt.authenticated === false ? 'text-[var(--warn)]' : 'text-[var(--fg-muted)]'}`}>
+                    {sub}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <div className="space-y-2">
-        <div className="px-1 text-xs font-medium text-[var(--fg-muted)]">选择目录</div>
+        <div className="px-1 text-xs font-medium text-[var(--fg-muted)]">目录</div>
         <div className="grouped-list">
-          {kind === 'chat' && (
-            <button
-              type="button"
-              onClick={() => {
-                platformBridge.haptic('light');
-                onClose();
-                onCreateSession('chat', null);
-              }}
-              className="grouped-row grouped-row-icon w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-2)] transition cursor-pointer"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
+          <button
+            type="button"
+            onClick={() => {
+              platformBridge.haptic('light');
+              onClose();
+              onCreateSession(kind, null, runtimeId);
+            }}
+            className="grouped-row grouped-row-icon w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-2)] transition cursor-pointer pressable"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              {kind === 'chat' ? (
                 <Sparkles className="w-4 h-4 text-[var(--accent)] shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-[14px] font-medium text-[var(--fg)] truncate">默认目录</div>
-                  <div className="text-[11px] font-mono text-[var(--fg-muted)] truncate">~/.kalicode/quick-chat</div>
+              ) : (
+                <FolderPlus className="w-4 h-4 text-[var(--accent)] shrink-0" />
+              )}
+              <div className="min-w-0">
+                <div className="text-[14px] font-medium text-[var(--fg)] truncate">
+                  {kind === 'chat' ? '快速 Chat' : '快速 Code'}
+                </div>
+                <div className="text-[11px] font-mono text-[var(--fg-muted)] truncate">
+                  {kind === 'chat' ? '~/.kalicode/quick-chat' : '~/workspace/quick-code/…'}
                 </div>
               </div>
-              <ChevronRight className="w-4 h-4 text-[var(--fg-faint)] shrink-0" />
-            </button>
-          )}
+            </div>
+            <ChevronRight className="w-4 h-4 text-[var(--fg-faint)] shrink-0" />
+          </button>
 
           {codeWorkspaces.map((ws) => (
             <button
@@ -836,9 +923,9 @@ export function NewSessionPickerSheet({
               onClick={() => {
                 platformBridge.haptic('light');
                 onClose();
-                onCreateSession(kind, ws);
+                onCreateSession(kind, ws, runtimeId);
               }}
-              className="grouped-row grouped-row-icon w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-2)] transition cursor-pointer"
+              className="grouped-row grouped-row-icon w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-2)] transition cursor-pointer pressable"
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <FolderCode className="w-4 h-4 text-[var(--fg-muted)] shrink-0" />
@@ -852,10 +939,6 @@ export function NewSessionPickerSheet({
               <ChevronRight className="w-4 h-4 text-[var(--fg-faint)] shrink-0" />
             </button>
           ))}
-
-          {kind === 'code' && codeWorkspaces.length === 0 && (
-            <div className="px-4 py-5 text-center text-xs text-[var(--fg-muted)]">暂无目录</div>
-          )}
         </div>
       </div>
 
@@ -869,7 +952,7 @@ export function NewSessionPickerSheet({
         className="w-full py-3 rounded-xl bg-[var(--surface-1)] border border-[var(--line)] text-[13px] font-medium text-[var(--fg)] inline-flex items-center justify-center gap-2 cursor-pointer pressable"
       >
         <FolderPlus className="w-4 h-4 text-[var(--fg-muted)]" />
-        <span>新建 / 克隆 / 导入目录</span>
+        <span>新建或导入目录</span>
       </button>
     </SheetFrame>
   );

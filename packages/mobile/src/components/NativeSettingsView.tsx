@@ -603,7 +603,7 @@ export function NativeSettingsView({
                   <div className="grouped-list">
                     {(
                       [
-                        ['raw', '关闭（端到端直出）'],
+                        ['raw', '关闭'],
                         ['clean-fluent', '流畅整理'],
                         ['prompt-refine', '指令精炼'],
                       ] as const
@@ -831,7 +831,7 @@ export function NativeSettingsView({
               <div className="grouped-list">
                 {(
                   [
-                    ['power-save', '安全省电（推荐）', '当前回复跑完且切后台 30 秒后自动关闭 CLI 进程'],
+                    ['power-save', '省电', '后台闲置 30 秒后释放 CLI'],
                     ['kill-on-close', '划掉即停', '从后台划掉 App 时立刻终止所有 CLI 进程'],
                     ['keep-running', '长任务常驻', '切后台保持运行，可从通知栏一键停止全部任务'],
                   ] as Array<[BackgroundPolicy, string, string]>
@@ -1094,6 +1094,7 @@ export function NativeSettingsView({
                 />
                 <div className="flex gap-2">
                   <input
+                    type="password"
                     value={hostToken}
                     onChange={(e) => setHostToken(e.target.value)}
                     placeholder="Bearer Token"
@@ -1153,16 +1154,52 @@ export function NativeSettingsView({
                 </div>
               )}
 
+              {hostInfo && hostInfo.runtimes && hostInfo.runtimes.length > 0 && (
+                <div className="space-y-2">
+                  <div className="px-1 text-[var(--fg-muted)] font-medium">CLI 引擎</div>
+                  <div className="grouped-list">
+                    {hostInfo.runtimes.map((rt) => (
+                      <div key={rt.id} className="grouped-row px-4 py-3 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-[14px] font-medium text-[var(--fg)] flex items-center gap-2">
+                            <span>{rt.name}</span>
+                            {rt.version && (
+                              <span className="text-[11px] font-mono text-[var(--fg-faint)] truncate max-w-[140px]">
+                                {rt.version}
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            className={`text-[11px] font-medium shrink-0 ${
+                              rt.installed === false
+                                ? 'text-[var(--danger)]'
+                                : rt.authenticated === false
+                                ? 'text-[var(--warn)]'
+                                : 'text-[var(--live)]'
+                            }`}
+                          >
+                            {rt.installed === false ? '未安装' : rt.authenticated === false ? '待登录' : '已就绪'}
+                          </span>
+                        </div>
+                        {rt.authHint && (
+                          <div className="text-[11px] font-mono text-[var(--fg-muted)] break-all">{rt.authHint}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {hostInfo && (
                 <div className="space-y-2">
-                  <div className="px-1 text-[var(--fg-muted)] font-medium">Android 系统扩展框架 (MCP)</div>
+                  <div className="px-1 text-[var(--fg-muted)] font-medium">Android MCP</div>
                   <div className="grouped-list">
                     <div className="grouped-row px-4 py-3.5 flex items-center justify-between gap-3">
                       <div className="flex items-start gap-2.5">
                         <Plug className="w-4 h-4 text-[var(--fg-muted)] mt-0.5 shrink-0" />
                         <div>
-                          <div className="text-[14px] font-medium text-[var(--fg)]">启用 Android MCP 工具集</div>
-                          <div className="text-[11px] text-[var(--fg-muted)]">App 内置统一桥接（打开 App 自动就绪）</div>
+                          <div className="text-[14px] font-medium text-[var(--fg)]">启用 Android MCP</div>
+                          <div className="text-[11px] text-[var(--fg-muted)]">App 内置桥接</div>
                         </div>
                       </div>
                       <Switch
@@ -1175,7 +1212,7 @@ export function NativeSettingsView({
                         <div className="grouped-row px-4 py-3 space-y-2">
                           <div className="flex items-center justify-between gap-2 text-[12px]">
                             <span className="text-[var(--fg-muted)]">Android Bridge (:8790)</span>
-                            <span className={mcpStatus?.bridge.ok ? 'text-emerald-400 font-medium' : 'text-amber-400'}>
+                            <span className={mcpStatus?.bridge.ok ? 'text-[var(--live)] font-medium' : 'text-[var(--warn)]'}>
                               {mcpStatus?.bridge.ok
                                 ? `已就绪 · Root${mcpStatus.bridge.rootAvailable ? '✓' : '×'} · 无障碍${mcpStatus.bridge.accessibilityConnected ? '✓' : '×'} · 通知${mcpStatus.bridge.notificationConnected ? '✓' : '×'}`
                                 : '未连接'}

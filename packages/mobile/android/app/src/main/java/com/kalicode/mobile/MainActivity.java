@@ -83,12 +83,14 @@ public class MainActivity extends BridgeActivity {
      * - When status bar hiding suppresses adjustResize, applies exact overlap as bottom padding
      *   and immediately clears back to 0 when the IME closes.
      */
+    private android.view.ViewTreeObserver.OnGlobalLayoutListener imeLayoutListener;
+
     private void installImeOverlapGuard() {
         final View decor = getWindow().getDecorView();
         final View contentRoot = findViewById(android.R.id.content);
         if (decor == null || contentRoot == null) return;
 
-        decor.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+        imeLayoutListener = () -> {
             if (decor.getPaddingBottom() != 0) {
                 decor.setPadding(0, 0, 0, 0);
             }
@@ -103,7 +105,20 @@ public class MainActivity extends BridgeActivity {
             if (contentRoot.getPaddingBottom() != targetPadding) {
                 contentRoot.setPadding(0, 0, 0, targetPadding);
             }
-        });
+        };
+        decor.getViewTreeObserver().addOnGlobalLayoutListener(imeLayoutListener);
+    }
+
+    @Override
+    public void onDestroy() {
+        if (imeLayoutListener != null) {
+            View decor = getWindow().getDecorView();
+            if (decor != null && decor.getViewTreeObserver().isAlive()) {
+                decor.getViewTreeObserver().removeOnGlobalLayoutListener(imeLayoutListener);
+            }
+            imeLayoutListener = null;
+        }
+        super.onDestroy();
     }
 
     @Override

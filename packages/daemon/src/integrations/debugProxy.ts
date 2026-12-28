@@ -19,13 +19,20 @@ export class DebugProxyServer {
   }
 
   async setTarget(port: number | null): Promise<{ running: boolean; proxyPort: number; targetPort: number | null }> {
-    this.targetPort = port;
     if (!port) {
+      this.targetPort = null;
       await this.stop();
       return this.getStatus();
     }
+    const prev = this.targetPort;
+    this.targetPort = port;
     if (!this.server) {
-      await this.start();
+      try {
+        await this.start();
+      } catch (err) {
+        this.targetPort = prev;
+        throw err;
+      }
     }
     return this.getStatus();
   }
@@ -85,15 +92,22 @@ console.error=function(){
           },
         },
         (proxyRes) => {
-          res.writeHead(proxyRes.statusCode ?? 200, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Access-Control-Allow-Origin': '*',
+          proxyRes.on('error', () => {
+            if (!res.headersSent) res.writeHead(502);
+            res.end();
           });
+          if (!res.headersSent) {
+            res.writeHead(proxyRes.statusCode ?? 200, {
+              'Content-Type': 'application/json; charset=utf-8',
+            });
+          }
           proxyRes.pipe(res);
         }
       );
       proxyReq.on('error', () => {
-        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        if (!res.headersSent) {
+          res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        }
         res.end('Feedback bridge error');
       });
       proxyReq.end(body);
@@ -124,30 +138,55 @@ console.error=function(){
           },
         },
         (proxyRes) => {
+          proxyRes.on('error', () => {
+            if (!res.headersSent) res.writeHead(502);
+            res.end();
+          });
           const ct = String(proxyRes.headers['content-type'] ?? '');
           if (ct.includes('text/html')) {
             const chunks: Buffer[] = [];
-            proxyRes.on('data', (c: Buffer) => chunks.push(c));
+            let htmlBytes = 0;
+            const maxHtmlBytes = 2 * 1024 * 1024;
+            let overflow = false;
+            proxyRes.on('data', (c: Buffer) => {
+              if (overflow) return;
+              htmlBytes += c.length;
+              if (htmlBytes > maxHtmlBytes) {
+                overflow = true;
+                if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('HTML response too large for debug proxy');
+                proxyRes.destroy();
+                return;
+              }
+              chunks.push(c);
+            });
             proxyRes.on('end', () => {
+              if (overflow) return;
               let html = Buffer.concat(chunks).toString('utf-8');
               const script = this.buildInjectedScript();
               html = /<\/head>/i.test(html) ? html.replace(/<\/head>/i, () => script + '</head>') : script + html;
               const headers = { ...proxyRes.headers };
               delete headers['content-length'];
               delete headers['content-encoding'];
-              res.writeHead(proxyRes.statusCode ?? 200, headers);
+              if (!res.headersSent) res.writeHead(proxyRes.statusCode ?? 200, headers);
               res.end(html);
             });
           } else {
-            res.writeHead(proxyRes.statusCode ?? 200, proxyRes.headers);
+            if (!res.headersSent) res.writeHead(proxyRes.statusCode ?? 200, proxyRes.headers);
             proxyRes.pipe(res);
           }
         }
       );
 
       proxyReq.on('error', (err) => {
-        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        if (!res.headersSent) {
+          res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        }
         res.end(`Proxy error: ${err.message}`);
+      });
+
+      req.on('close', () => {
+        if (!res.writableEnded) proxyReq.destroy();
       });
 
       req.pipe(proxyReq);

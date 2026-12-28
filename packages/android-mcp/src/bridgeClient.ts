@@ -13,17 +13,23 @@ interface LocalDaemonConfig {
   androidMcp?: AndroidMcpConfig;
 }
 
+let cachedConfig: { path: string; mtimeMs: number; data: LocalDaemonConfig } | null = null;
+
 export function loadLocalConfig(): LocalDaemonConfig {
   const dataDir = process.env.KALICODE_DATA_DIR || path.join(os.homedir(), '.kalicode');
   const cfgPath = path.join(dataDir, 'config.json');
   try {
-    if (fs.existsSync(cfgPath)) {
-      return JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as LocalDaemonConfig;
+    const st = fs.statSync(cfgPath);
+    if (cachedConfig && cachedConfig.path === cfgPath && cachedConfig.mtimeMs === st.mtimeMs) {
+      return cachedConfig.data;
     }
+    const data = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as LocalDaemonConfig;
+    cachedConfig = { path: cfgPath, mtimeMs: st.mtimeMs, data };
+    return data;
   } catch {
-    // ignore
+    cachedConfig = null;
+    return {};
   }
-  return {};
 }
 
 export function loadMcpConfig(): AndroidMcpConfig {

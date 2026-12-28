@@ -153,11 +153,21 @@ public class KaliBridgeHttpServer {
     }
 
     private boolean verifyToken(String bearer) {
+        if (bearer == null || bearer.isEmpty()) return false;
         String expected = fetchTokenFromDaemon(false);
-        if (expected.isEmpty()) return true;
-        if (expected.equals(bearer)) return true;
-        expected = fetchTokenFromDaemon(true);
-        return expected.isEmpty() || expected.equals(bearer);
+        if (expected.isEmpty()) {
+            expected = fetchTokenFromDaemon(true);
+        }
+        if (expected.isEmpty()) return false;
+        byte[] a = expected.getBytes(StandardCharsets.UTF_8);
+        byte[] b = bearer.getBytes(StandardCharsets.UTF_8);
+        if (java.security.MessageDigest.isEqual(a, b)) return true;
+        String refreshed = fetchTokenFromDaemon(true);
+        if (refreshed.isEmpty()) return false;
+        return java.security.MessageDigest.isEqual(
+                refreshed.getBytes(StandardCharsets.UTF_8),
+                b
+        );
     }
 
     private Response route(Request req) throws Exception {
@@ -301,6 +311,7 @@ public class KaliBridgeHttpServer {
                     fbBody.put("normalized", false);
                     String mode = body.optString("mode", "click").trim().toLowerCase(Locale.ROOT);
                     fbBody.put("longPress", "longclick".equals(mode) || "long".equals(mode));
+                    fbBody.put("mode", mode);
                     Response fb = RootBridgeHandlers.handleUiTapFallback(fbBody);
                     return fb;
                 }
@@ -528,15 +539,26 @@ public class KaliBridgeHttpServer {
 
     private synchronized void ensureTtsInitialized() {
         if (tts != null && ttsReady) return;
+        if (tts != null) {
+            try { tts.shutdown(); } catch (Exception ignored) {}
+            tts = null;
+            ttsReady = false;
+        }
         CountDownLatch latch = new CountDownLatch(1);
         mainHandler.post(() -> {
             tts = new TextToSpeech(appContext, status -> {
-                if (status == TextToSpeech.SUCCESS) {
+                if (status == TextToSpeech.SUCCESS && tts != null) {
                     int r = tts.setLanguage(Locale.SIMPLIFIED_CHINESE);
                     if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
                         tts.setLanguage(Locale.getDefault());
                     }
                     ttsReady = true;
+                } else {
+                    if (tts != null) {
+                        try { tts.shutdown(); } catch (Exception ignored) {}
+                        tts = null;
+                    }
+                    ttsReady = false;
                 }
                 latch.countDown();
             });

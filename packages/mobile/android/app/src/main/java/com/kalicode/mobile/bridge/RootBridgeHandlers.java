@@ -558,10 +558,13 @@ public class RootBridgeHandlers {
         int y = normalized ? (int) Math.round(ry * wh[1]) : (int) Math.round(ry);
         boolean longPress = body.optBoolean("longPress", false)
                 || "longclick".equalsIgnoreCase(body.optString("mode", ""));
+        boolean doubleClick = "doubleclick".equalsIgnoreCase(body.optString("mode", ""));
         int durationMs = body.optInt("durationMs", 650);
 
         ExecResult res = longPress
                 ? sh("input swipe " + x + " " + y + " " + x + " " + y + " " + durationMs, 5000)
+                : doubleClick
+                ? sh("input tap " + x + " " + y + " && sleep 0.09 && input tap " + x + " " + y, 5000)
                 : sh("input tap " + x + " " + y, 4000);
 
         JSONObject o = new JSONObject();
@@ -668,9 +671,23 @@ public class RootBridgeHandlers {
             case "camera": return new File("/sdcard/DCIM/Camera");
             case "documents": return new File("/sdcard/Documents");
             case "kalicode": return new File("/sdcard/Download/KaliCode");
-            default:
-                if (p.startsWith("/sdcard") || p.startsWith("/storage/emulated/0")) return new File(p);
-                return new File("/sdcard", p);
+            default: {
+                File raw = (p.startsWith("/sdcard") || p.startsWith("/storage/emulated/0"))
+                        ? new File(p)
+                        : new File("/sdcard", p);
+                try {
+                    String canon = raw.getCanonicalPath();
+                    String sdCanon = new File("/sdcard").getCanonicalPath();
+                    String emuCanon = new File("/storage/emulated/0").getCanonicalPath();
+                    if (!canon.equals(sdCanon) && !canon.startsWith(sdCanon + File.separator)
+                            && !canon.equals(emuCanon) && !canon.startsWith(emuCanon + File.separator)) {
+                        return new File("/sdcard");
+                    }
+                    return new File(canon);
+                } catch (Exception ignored) {
+                    return new File("/sdcard");
+                }
+            }
         }
     }
 
@@ -680,9 +697,13 @@ public class RootBridgeHandlers {
         int maxEntries = Math.max(1, Math.min(200, body.optInt("maxEntries", 60)));
 
         File dir = resolveSdcardDir(!path.isEmpty() ? path : alias);
-        if ("screenshots".equalsIgnoreCase(alias) && (!dir.exists() || dir.listFiles() == null || dir.listFiles().length == 0)) {
+        File[] files = dir.exists() ? dir.listFiles() : null;
+        if ("screenshots".equalsIgnoreCase(alias) && (files == null || files.length == 0)) {
             File alt = new File("/sdcard/DCIM/Screenshots");
-            if (alt.exists()) dir = alt;
+            if (alt.exists()) {
+                dir = alt;
+                files = dir.listFiles();
+            }
         }
         if (!dir.exists() || !dir.isDirectory()) {
             // Built-in aliases (e.g. screenshots before first screenshot is taken) return empty list cleanly instead of 404
@@ -699,9 +720,13 @@ public class RootBridgeHandlers {
             return Response.error(404, "Directory not found: " + dir.getAbsolutePath());
         }
 
-        File[] files = dir.listFiles();
         if (files == null) files = new File[0];
-        Arrays.sort(files, Comparator.comparingLong(File::lastModified).reversed());
+        final Map<File, Long> mtimeMap = new java.util.HashMap<>(files.length);
+        for (File f : files) mtimeMap.put(f, f.lastModified());
+        Arrays.sort(files, (a, b) -> Long.compare(
+                mtimeMap.getOrDefault(b, 0L),
+                mtimeMap.getOrDefault(a, 0L)
+        ));
 
         JSONArray arr = new JSONArray();
         for (int i = 0; i < Math.min(maxEntries, files.length); i++) {
@@ -711,7 +736,7 @@ public class RootBridgeHandlers {
             item.put("path", f.getAbsolutePath());
             item.put("isDir", f.isDirectory());
             item.put("size", f.isDirectory() ? 0 : f.length());
-            item.put("mtimeMs", f.lastModified());
+            item.put("mtimeMs", mtimeMap.getOrDefault(f, 0L));
             arr.put(item);
         }
 
@@ -745,7 +770,7 @@ public class RootBridgeHandlers {
             ExecResult cp = sh(
                     "mkdir -p " + shellQuote(parent)
                             + " && cp " + shellQuote(f.getAbsolutePath()) + " " + shellQuote(hostDest)
-                            + " && chown -R 20000:20000 " + shellQuote(parent),
+                            + " && chown 20000:20000 " + shellQuote(hostDest),
                     15_000
             );
             if (cp.code != 0) return Response.error(500, "copy-to-kali failed: " + cp.output.trim());
@@ -1327,9 +1352,19 @@ public class RootBridgeHandlers {
     }
 
     private static String toKaliHostPath(String kaliPath) {
-        if (kaliPath.startsWith(KALI_ROOT)) return kaliPath;
-        if (kaliPath.startsWith("/")) return KALI_ROOT + kaliPath;
-        return KALI_ROOT + "/home/dev/" + kaliPath;
+        String candidate;
+        if (kaliPath.startsWith(KALI_ROOT)) candidate = kaliPath;
+        else if (kaliPath.startsWith("/")) candidate = KALI_ROOT + kaliPath;
+        else candidate = KALI_ROOT + "/home/dev/" + kaliPath;
+        try {
+            String canon = new File(candidate).getCanonicalPath();
+            String rootCanon = new File(KALI_ROOT).getCanonicalPath();
+            if (canon.equals(rootCanon) || canon.startsWith(rootCanon + File.separator)) {
+                return canon;
+            }
+        } catch (Exception ignored) {
+        }
+        return KALI_ROOT + "/home/dev/.kalicode/exchange";
     }
 
     private static String resolveHostOrKaliPath(String rawPath) {
